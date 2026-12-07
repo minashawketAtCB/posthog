@@ -172,7 +172,7 @@ class TestSubjectLength(TestCase):
         ]
     )
     def test_overlong_input_carries_no_email_or_domain(self, _name: str, kwargs: dict[str, str]) -> None:
-        subject = normalize_subject(**kwargs)
+        subject = normalize_subject(email=kwargs.get("email"), domain=kwargs.get("domain"))
         assert subject.email is None and subject.domain is None
 
 

@@ -14,7 +14,7 @@ from posthog.dataclasses import frozen
 
 from ..metrics import LAST_SYNC_GAUGE, SYNC_COUNTER
 from .hub_auth import RULES_PURPOSE, mint_rules_token
-from .snapshot import mark_synced, stored_version, write_snapshot
+from .snapshot import confirm_snapshot, mark_synced, stored_snapshot, write_snapshot
 
 logger = structlog.get_logger(__name__)
 
@@ -71,9 +71,10 @@ def sync_access_rules() -> SyncResult:
         return SyncResult(status="not_configured")
 
     headers = {"Authorization": f"Bearer {mint_rules_token()}"}
-    version = stored_version()
-    if version:
-        headers["If-None-Match"] = f'"{version}"'
+    stored = stored_snapshot()
+    if stored is not None:
+        headers["If-None-Match"] = f'"{stored.version}"'
+    confirmed_at = time.time()
 
     try:
         response = requests.get(
@@ -81,12 +82,17 @@ def sync_access_rules() -> SyncResult:
             params={"region": settings.SECURITY_HUB_REGION},
             headers=headers,
             timeout=REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
         if response.status_code == 304:
+            if stored is None or not confirm_snapshot(stored, confirmed_at):
+                raise InvalidSnapshot("The confirmed access rules no longer match the regional snapshot.")
             _mark_success()
             SYNC_COUNTER.labels(result="unchanged").inc()
             return SyncResult(status="unchanged")
         response.raise_for_status()
+        if response.status_code != 200:
+            raise InvalidSnapshot("The hub answered with an unexpected response status.")
         body = response.json()
         generated_at_ms = _parse_generated_at_ms(body.get("generatedAt")) if isinstance(body, dict) else None
         if (
@@ -101,7 +107,7 @@ def sync_access_rules() -> SyncResult:
         SYNC_COUNTER.labels(result="failed").inc()
         raise
 
-    outcome = write_snapshot(body["version"], body["rules"], generated_at_ms)
+    outcome = write_snapshot(body["version"], body["rules"], generated_at_ms, confirmed_at=confirmed_at)
     # The hub answered, so this counts as contact even if the write lost the ordering race.
     _mark_success()
     if not outcome.applied:

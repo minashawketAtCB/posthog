@@ -5,6 +5,8 @@ import ipaddress
 import dataclasses
 from collections.abc import Iterable
 
+import idna
+
 from posthog.dataclasses import frozen
 
 # Gmail ignores dots in the local part, so one mailbox has many spellings.
@@ -64,6 +66,11 @@ def _parse_ip(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
         return None
 
 
+def _normalize_address(address: str, *, preserve_domain_case: bool) -> str:
+    local, at, domain = address.strip().rpartition("@")
+    return f"{local.lower()}@{domain}" if preserve_domain_case and at else address.strip().lower()
+
+
 def normalize_subject(
     *,
     email: str | None = None,
@@ -71,14 +78,17 @@ def normalize_subject(
     user_uuid: str | None = None,
     organization_ids: Iterable[str] = (),
     ip: str | None = None,
+    preserve_domain_case: bool = False,
 ) -> Subject:
-    address = (email or "").strip().lower() or None
+    address = _normalize_address(email or "", preserve_domain_case=preserve_domain_case) or None
     if address and len(address) > MAX_ADDRESS_LENGTH:
         address = None
     if address:
         subject_domain = address.rpartition("@")[2] or None
     else:
-        subject_domain = (domain or "").strip().lower().removeprefix("@") or None
+        subject_domain = (domain or "").strip().removeprefix("@") or None
+        if subject_domain and not preserve_domain_case:
+            subject_domain = subject_domain.lower()
     if subject_domain and len(subject_domain) > MAX_ADDRESS_LENGTH:
         subject_domain = None
     subject = Subject(
@@ -102,3 +112,29 @@ def normalize_subject(
             domain=folded_domain or None,
         ),
     )
+
+
+def ascii_domain(domain: str) -> str:
+    return idna.encode(domain, uts46=True, transitional=False, std3_rules=True).decode("ascii").removesuffix(".")
+
+
+def idna_subject_variants(subject: Subject) -> list[Subject]:
+    if subject.domain is None:
+        return [subject]
+    ascii_name = ascii_domain(subject.domain)
+    unicode_name = idna.decode(ascii_name)
+    folded_name = fold_lookalikes(unicode_name)
+    variants = [subject]
+    for domain in dict.fromkeys((ascii_name, unicode_name, folded_name, ascii_domain(folded_name))):
+        if domain == subject.domain:
+            continue
+        address = f"{subject.email.rpartition('@')[0]}@{domain}" if subject.email else None
+        variants.append(
+            dataclasses.replace(
+                subject,
+                domain=domain,
+                email=address,
+                email_root=fold_email_root(address) if address else None,
+            )
+        )
+    return variants
