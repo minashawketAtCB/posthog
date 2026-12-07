@@ -1627,7 +1627,7 @@ _EMPTY_LOG_FILTER_GROUP = {"type": "AND", "values": [{"type": "AND", "values": [
 
 # Only server compilation writes these. The CDP worker runs any compiled code it finds, so a copy sent by a
 # client must never be stored or forwarded, including on raw values that a lenient save keeps unvalidated.
-COMPILED_KEYS = ("bytecode", "bytecode_error", "bytecode_contract", "transpiled", "input_deps")
+COMPILED_KEYS = ("bytecode", "bytecode_sig", "bytecode_error", "bytecode_contract", "transpiled", "input_deps")
 
 
 def strip_compiled_keys(item: Any) -> None:
@@ -1639,13 +1639,18 @@ def strip_compiled_keys(item: Any) -> None:
 
 def strip_compiled_filter_keys(filters: Any) -> None:
     """Drop compiled output from a filters object and from every entry and property filter nested in it, in place."""
-    if isinstance(filters, dict):
-        strip_compiled_keys(filters)
+    # A loop rather than recursion, so a deeply nested request can't exhaust the stack.
+    pending = [filters]
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict):
+            continue
+        strip_compiled_keys(item)
         for key in ("events", "actions", "data_warehouse", "properties", "values"):
-            entries = filters.get(key)
+            entries = item.get(key)
             if isinstance(entries, list):
-                for entry in entries:
-                    strip_compiled_filter_keys(entry)
+                pending.extend(entries)
+        pending.append(item.get("filter_group"))
 
 
 def strip_compiled_input_keys(inputs: Any) -> None:

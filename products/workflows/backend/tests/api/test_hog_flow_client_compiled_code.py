@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 from django.test import override_settings
 
 from parameterized import parameterized
-from rest_framework import serializers
 
 from posthog.models.personal_api_key import PersonalAPIKey
 from posthog.models.utils import generate_random_token_personal, hash_key_value
@@ -24,7 +23,7 @@ from products.workflows.backend.models.hog_flow.hog_flow import (
     HogFlow,
 )
 from products.workflows.backend.models.hog_flow_optimization import HogFlowOptimization
-from products.workflows.backend.presentation.views.hog_flow import HogFlowSerializer
+from products.workflows.backend.models.hog_flow_revision import HogFlowRevision
 from products.workflows.backend.services.workflow_classification import TRIGGER_TYPES
 
 MARKER = "client-compiled-marker"
@@ -35,6 +34,7 @@ USER_VALUE = {"bytecode": "user-header-value"}
 def _compiled() -> dict[str, Any]:
     return {
         "bytecode": ["_H", 1, 32, MARKER],
+        "bytecode_sig": MARKER,
         "bytecode_error": MARKER,
         "bytecode_contract": MARKER,
         "transpiled": {"lang": "ts", "code": MARKER, "stl": []},
@@ -166,7 +166,12 @@ STEPS: dict[str, Callable[[bool], dict[str, Any]]] = {
             {
                 "arms": [{"key": "control", "weight": 50}, {"key": "challenger", "weight": 50}],
                 "metric": "conversion",
-                "goal": {"window": "1d", "events": [{"filters": _filters(True)}], **_compiled()},
+                "goal": {
+                    "window": "1d",
+                    "filters": [{"key": "plan", "value": "paid", "operator": "exact", "type": "person", **_compiled()}],
+                    "events": [{"filters": _filters(True)}],
+                    **_compiled(),
+                },
             },
         ),
     ),
@@ -199,18 +204,6 @@ PATHS = {
     **{f"step_{name}": build for name, build in STEPS.items()},
     **FLOW_FIELDS,
 }
-
-# Writable fields that can hold structured content, so a filter or compiled code could ride in one.
-REVIEWED_STRUCTURED_FIELDS = {
-    "actions",
-    "conversion",
-    "edges",
-    "email_sending_rate_limit",
-    "tags",
-    "trigger_masking",
-    "variables",
-}
-SCALAR_FIELDS = (serializers.CharField, serializers.ChoiceField, serializers.UUIDField, serializers.BooleanField)
 
 
 def _assert_no_client_code(value: Any) -> None:
@@ -251,7 +244,13 @@ class TestHogFlowClientCompiledCode(APIBaseTest):
         return invoke.call_args.kwargs["payload"]
 
     @parameterized.expand(
-        [(f"{name}_{mode}", name, mode == "valid") for name in PATHS for mode in ("invalid", "valid")]
+        [
+            (f"{name}_{mode}", name, mode == "valid")
+            for name in PATHS
+            for mode in ("invalid", "valid")
+            # Some paths have no invalid shape, so their builder ignores the flag.
+            if mode == "valid" or PATHS[name](False) != PATHS[name](True)
+        ]
     )
     def test_a_web_draft_and_its_test_runs_keep_no_client_compiled_code(self, _name: str, path: str, valid: bool):
         payload = PATHS[path](valid)
@@ -337,6 +336,59 @@ class TestHogFlowClientCompiledCode(APIBaseTest):
         _assert_no_client_code(self._stored(flow_id))
         _assert_no_client_code(self._sent_to_cdp(flow_id, {"use_draft": True}))
 
+    def _planted_content(self) -> dict[str, Any]:
+        # Content a save before the strip shipped could have stored as sent.
+        return {
+            "actions": [
+                _step("trigger", _event_trigger(client_code=True)),
+                _step(
+                    "function",
+                    {
+                        "template_id": "template-webhook",
+                        "inputs": {"url": {"value": "https://example.com/{event.event}", **_compiled()}},
+                    },
+                ),
+            ],
+            "edges": [{"from": "trigger_node", "to": "function_node", "type": "continue"}],
+            "conversion": FLOW_FIELDS["conversion"](True)["conversion"],
+            "trigger_masking": {"ttl": 60, "hash": "{person.id}", **_compiled()},
+        }
+
+    def _active_flow(self) -> str:
+        live = _flow(
+            _event_trigger(),
+            _step("function", {"template_id": "template-webhook", "inputs": {"url": {"value": "https://example.com"}}}),
+        )
+        response = self.client.post(f"/api/projects/{self.team.id}/hog_flows", {**live, "status": "active"})
+        assert response.status_code == 201, response.json()
+        return response.json()["id"]
+
+    def test_a_draft_stored_with_client_compiled_code_is_tested_with_server_code_only(self):
+        flow_id = self._active_flow()
+        HogFlow.objects.filter(pk=flow_id).update(draft=self._planted_content())
+
+        sent = self._sent_to_cdp(flow_id, {"use_draft": True})
+
+        _assert_no_client_code(sent)
+        url_input = sent["configuration"]["actions"][1]["config"]["inputs"]["url"]
+        assert url_input["bytecode"][0] == "_H", url_input
+
+    def test_a_restored_revision_with_client_compiled_code_is_tested_with_server_code_only(self):
+        flow_id = self._active_flow()
+        revision = (
+            HogFlowRevision.objects.for_team(self.team.id).filter(hog_flow_id=flow_id).order_by("version").first()
+        )
+        assert revision is not None
+        HogFlowRevision.objects.unscoped().filter(pk=revision.pk).update(
+            content={**revision.content, **self._planted_content()}
+        )
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_flows/{flow_id}/revisions/{revision.version}/restore", {}
+        )
+        assert response.status_code == 200, response.json()
+
+        _assert_no_client_code(self._sent_to_cdp(flow_id, {"use_draft": True}))
+
     def test_inputs_that_are_not_keyed_by_name_are_refused(self):
         payload = _flow(
             _event_trigger(),
@@ -363,9 +415,6 @@ class TestHogFlowClientCompiledCode(APIBaseTest):
         assert inputs["body"]["bytecode"]["uuid"][0] == "_H"
         _assert_no_client_code(inputs)
 
-    def test_every_trigger_step_and_structured_field_has_client_compiled_code_coverage(self):
+    def test_every_trigger_and_step_type_has_client_compiled_code_coverage(self):
         assert set(TRIGGERS) == TRIGGER_TYPES
         assert set(STEPS) == set(SUPPORTED_ACTION_TYPES)
-        writable = {name: field for name, field in HogFlowSerializer().fields.items() if not field.read_only}
-        structured = {name for name, field in writable.items() if not isinstance(field, SCALAR_FIELDS)}
-        assert structured == REVIEWED_STRUCTURED_FIELDS

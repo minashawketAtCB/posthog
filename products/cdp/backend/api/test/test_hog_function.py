@@ -5279,6 +5279,40 @@ class TestLogTransformationAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
                 None,
             ),
             (
+                "client_compiled_code_dropped",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "bytecode": ["_H", 1, 32, "client"],
+                        "values": [
+                            {
+                                "type": "AND",
+                                "transpiled": "client",
+                                "values": [
+                                    {
+                                        "key": "env",
+                                        "operator": "exact",
+                                        "value": "prod",
+                                        "type": "log_attribute",
+                                        "bytecode": ["_H", 1, 32, "client"],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_201_CREATED,
+                {
+                    "type": "AND",
+                    "values": [
+                        {
+                            "type": "AND",
+                            "values": [{"key": "env", "operator": "exact", "value": "prod", "type": "log_attribute"}],
+                        }
+                    ],
+                },
+            ),
+            (
                 "malformed_filter_group_rejected",
                 {"filter_group": {"type": "AND", "values": [{"key": "service.name", "value": "api"}]}},
                 status.HTTP_400_BAD_REQUEST,

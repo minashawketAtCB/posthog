@@ -804,10 +804,7 @@ def _strip_client_compiled_code(config: Any) -> None:
     for key in ("conditions", "events"):
         if isinstance(config.get(key), list):
             entries.extend(config[key])
-    goal = config.get("goal")
-    strip_compiled_keys(goal)
-    if isinstance(goal, dict) and isinstance(goal.get("events"), list):
-        entries.extend(goal["events"])
+    _strip_conversion_compiled_code(config.get("goal"))
     for entry in entries:
         if isinstance(entry, dict):
             strip_compiled_filter_keys(entry.get("filters"))
@@ -817,11 +814,13 @@ def _strip_conversion_compiled_code(conversion: Any) -> None:
     if not isinstance(conversion, dict):
         return
     strip_compiled_keys(conversion)
-    for property_filter in conversion.get("filters") or []:
-        strip_compiled_filter_keys(property_filter)
-    for entry in conversion.get("events") or []:
-        if isinstance(entry, dict):
-            strip_compiled_filter_keys(entry.get("filters"))
+    if isinstance(conversion.get("filters"), list):
+        for property_filter in conversion["filters"]:
+            strip_compiled_filter_keys(property_filter)
+    if isinstance(conversion.get("events"), list):
+        for entry in conversion["events"]:
+            if isinstance(entry, dict):
+                strip_compiled_filter_keys(entry.get("filters"))
 
 
 def _strip_client_compiled_proposal_code(content: dict[str, Any]) -> None:
@@ -8023,6 +8022,15 @@ class HogFlowViewSet(
             )
         return template
 
+    def _checked_test_configuration(self, content: dict[str, Any], hog_flow: WorkflowEditState) -> dict[str, Any]:
+        # A draft, approved proposal or restored revision stored before saves dropped a client's compiled code can
+        # still hold it. Validating it again like a draft save compiles it on the server before the worker sees it.
+        context = {**self.get_serializer_context(), "instance": hog_flow, "is_draft": True}
+        context.pop("event_source", None)
+        serializer = HogFlowTestConfigurationSerializer(data=content, context=context, partial=True)
+        serializer.is_valid(raise_exception=True)
+        return dict(serializer.validated_data)
+
     @extend_schema(request=HogFlowInvocationSerializer, responses={200: _FallbackSerializer})
     @action(detail=True, methods=["POST"])
     def invocations(self, request: Request, *args: Any, **kwargs: Any) -> Response:
@@ -8044,8 +8052,8 @@ class HogFlowViewSet(
         payload = dict(serializer.validated_data)
         self._send_as_saved_template(payload, payload.pop("message_template_id", None))
         if payload.pop("use_draft", False):
-            # The staged draft was validated when written, so it goes to the executor inline exactly
-            # like an explicit configuration override — workers never read (or cache) the draft column.
+            # The staged draft goes to the executor inline like an explicit configuration override, since
+            # workers never read (or cache) the draft column.
             if payload.get("configuration"):
                 raise exceptions.ValidationError(
                     {"use_draft": "Pass either use_draft or an explicit configuration override, not both."}
@@ -8065,7 +8073,7 @@ class HogFlowViewSet(
             draft_secrets = merge_secret_maps(hog_flow.encrypted_inputs, hog_flow.draft_encrypted_inputs)
             if isinstance(draft.get("actions"), list):
                 draft["actions"] = rehydrate_flow_secrets(draft["actions"], draft_secrets)
-            payload["configuration"] = draft
+            payload["configuration"] = self._checked_test_configuration(draft, hog_flow)
 
         configuration = payload.get("configuration") or {}
         # The worker runs `{...stored, ...configuration}`, so a field the request omits runs as stored.
