@@ -141,6 +141,7 @@ from products.cdp.backend.presentation.serializers import (
     liquid_template_errors,
     reject_new_non_email_senders,
     require_viewer_access_to_added_actions,
+    strip_compiled_filter_keys,
     strip_compiled_input_keys,
     strip_compiled_keys,
 )
@@ -795,7 +796,8 @@ def _strip_client_compiled_code(config: Any) -> None:
     # needs it, while a lenient draft keeps raw values and some trigger types aren't validated at all.
     if not isinstance(config, dict):
         return
-    strip_compiled_keys(config.get("filters"))
+    strip_compiled_keys(config)
+    strip_compiled_filter_keys(config.get("filters"))
     strip_compiled_keys(config.get("delay_until"))
     strip_compiled_input_keys(config.get("inputs"))
     entries = [config.get("condition")]
@@ -808,7 +810,18 @@ def _strip_client_compiled_code(config: Any) -> None:
         entries.extend(goal["events"])
     for entry in entries:
         if isinstance(entry, dict):
-            strip_compiled_keys(entry.get("filters"))
+            strip_compiled_filter_keys(entry.get("filters"))
+
+
+def _strip_conversion_compiled_code(conversion: Any) -> None:
+    if not isinstance(conversion, dict):
+        return
+    strip_compiled_keys(conversion)
+    for property_filter in conversion.get("filters") or []:
+        strip_compiled_filter_keys(property_filter)
+    for entry in conversion.get("events") or []:
+        if isinstance(entry, dict):
+            strip_compiled_filter_keys(entry.get("filters"))
 
 
 def _strip_client_compiled_proposal_code(content: dict[str, Any]) -> None:
@@ -817,12 +830,7 @@ def _strip_client_compiled_proposal_code(content: dict[str, Any]) -> None:
     for step in content.get("actions") or []:
         if isinstance(step, dict):
             _strip_client_compiled_code(step.get("config"))
-    conversion = content.get("conversion")
-    strip_compiled_keys(conversion)
-    if isinstance(conversion, dict) and isinstance(conversion.get("events"), list):
-        for entry in conversion["events"]:
-            if isinstance(entry, dict):
-                strip_compiled_keys(entry.get("filters"))
+    _strip_conversion_compiled_code(content.get("conversion"))
     strip_compiled_keys(content.get("trigger_masking"))
 
 
@@ -1571,6 +1579,8 @@ def _event_config_has_event_or_action(event_config: dict) -> bool:
 
 def _compile_conversion(conversion: dict[str, Any], context: dict[str, Any], strict: bool) -> None:
     """Compile a conversion goal's filters in place, replacing any bytecode the client sent."""
+    for property_filter in conversion.get("filters") or []:
+        strip_compiled_filter_keys(property_filter)
     filters = conversion.get("filters")
     if filters:
         serializer = HogFunctionFiltersSerializer(data={"properties": filters}, context=context)
@@ -1596,7 +1606,7 @@ def _compile_conversion(conversion: dict[str, Any], context: dict[str, Any], str
     for event_config in conversion_events:
         event_filters = event_config.get("filters")
         # A draft keeps invalid filters raw, and conversion isn't revalidated on a status-only activation.
-        strip_compiled_keys(event_filters)
+        strip_compiled_filter_keys(event_filters)
         if event_filters is not None:
             event_serializer = HogFunctionFiltersSerializer(data=event_filters, context=context)
             if not strict:

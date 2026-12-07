@@ -1637,6 +1637,17 @@ def strip_compiled_keys(item: Any) -> None:
             item.pop(key, None)
 
 
+def strip_compiled_filter_keys(filters: Any) -> None:
+    """Drop compiled output from a filters object and from every entry and property filter nested in it, in place."""
+    if isinstance(filters, dict):
+        strip_compiled_keys(filters)
+        for key in ("events", "actions", "data_warehouse", "properties", "values"):
+            entries = filters.get(key)
+            if isinstance(entries, list):
+                for entry in entries:
+                    strip_compiled_filter_keys(entry)
+
+
 def strip_compiled_input_keys(inputs: Any) -> None:
     """Drop compiled output from every input of an inputs dict in place."""
     if isinstance(inputs, dict):
@@ -1666,7 +1677,8 @@ class HogFunctionFiltersSerializer(serializers.Serializer):
 
     def to_internal_value(self, data: Any) -> Any:
         if isinstance(data, dict):
-            data = {key: value for key, value in data.items() if key not in COMPILED_KEYS}
+            data = dict(data)
+            strip_compiled_filter_keys(data)
         # Weirdly nested serializers don't get this set...
         self.initial_data = data
         return super().to_internal_value(data)

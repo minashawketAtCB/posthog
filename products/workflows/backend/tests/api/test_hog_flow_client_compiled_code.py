@@ -43,9 +43,11 @@ def _compiled() -> dict[str, Any]:
 
 
 def _filters(valid: bool, client_code: bool = True) -> dict[str, Any]:
+    nested = _compiled() if client_code else {}
     filters = {
-        "events": [{"id": "$pageview", "name": "$pageview", "type": "events", "order": 0}],
-        **(_compiled() if client_code else {}),
+        "events": [{"id": "$pageview", "name": "$pageview", "type": "events", "order": 0, **nested}],
+        "properties": [{"key": "$browser", "value": "Chrome", "operator": "exact", "type": "event", **nested}],
+        **nested,
     }
     if not valid:
         filters["source"] = "not-a-valid-source"
@@ -125,7 +127,8 @@ TRIGGERS: dict[str, Callable[[bool], dict[str, Any]]] = {
 STEPS: dict[str, Callable[[bool], dict[str, Any]]] = {
     "trigger": TRIGGERS["event"],
     "function": lambda valid: _flow(
-        _event_trigger(), _step("function", {"template_id": "template-webhook", "inputs": _inputs(valid)})
+        _event_trigger(),
+        _step("function", {"template_id": "template-webhook", "inputs": _inputs(valid), **_compiled()}),
     ),
     "function_email": _fixed_template_step("function_email", "email"),
     "function_sms": _fixed_template_step("function_sms", "message"),
@@ -181,7 +184,7 @@ FLOW_FIELDS: dict[str, Callable[[bool], dict[str, Any]]] = {
         _event_trigger(),
         conversion={
             "window": "1d",
-            "filters": [{"key": "plan", "value": "paid", "operator": "exact", "type": "person"}],
+            "filters": [{"key": "plan", "value": "paid", "operator": "exact", "type": "person", **_compiled()}],
             "events": [{"filters": _filters(valid)}],
             **_compiled(),
         },
