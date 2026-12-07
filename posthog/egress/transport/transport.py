@@ -19,8 +19,10 @@ priority-based denial rule via :func:`_raise_if_denied` rather than each encodin
 from __future__ import annotations
 
 import re
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
@@ -392,9 +394,18 @@ class AsyncEgressClient(_EgressHooks, ABC):
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
+            request_started = False
             try:
                 await self._gate(scope, source, priority, url)
+                request_started = True
                 response = await session.request(method, url, headers=request_headers, **kwargs)
+            except asyncio.CancelledError:
+                if request_started:
+                    with suppress(Exception):
+                        self.observability.record_exception(
+                            source=source, scope=scope, method=method, url=url, endpoint=endpoint, outcome="cancelled"
+                        )
+                raise
             except EgressBudgetExhausted:
                 # A shed call is the limiter working as designed, not a failed request.
                 raise
