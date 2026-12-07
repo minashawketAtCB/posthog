@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError, OperationalError, transaction
+from django.db.models import F, Q, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 
 import structlog
@@ -34,6 +36,15 @@ MAX_RETRY_ATTEMPTS = 5
 # Cap for the catch-up loop when skipping missed recurring executions.
 # Prevents runaway iteration if a schedule has been dormant for a long time.
 MAX_CATCHUP_ITERATIONS = 1000
+
+BATCH_SIZE = 10000
+
+# A paused schedule has is_recurring false and keeps its recurrence config so that it can resume.
+# It stays due while paused, so the sweep does not select it. A blank string counts as no config.
+_PAUSED = Q(is_recurring=False) & (
+    (Q(recurrence_interval__isnull=False) & ~Q(recurrence_interval=""))
+    | (Q(cron_expression__isnull=False) & ~Q(cron_expression=""))
+)
 
 # Prometheus metric for tracking missed scheduled executions
 SCHEDULED_CHANGE_MISSED_EXECUTIONS = Counter(
@@ -187,32 +198,45 @@ def compute_next_run_cron(cron_expr: str, current: datetime, tz: tzinfo = UTC) -
 def process_scheduled_changes() -> None:
     try:
         with transaction.atomic():
+            # A row that stays due after a sweep, such as a recurring schedule whose re-gate is deferred,
+            # is selected again by the next sweep. Each project's oldest due row is taken before any
+            # project's second row. So one project's rows that stay due cannot hold back another
+            # project's oldest due row unless BATCH_SIZE other projects also have due rows.
+            now = timezone.now()
+            batch_ids = (
+                ScheduledChange.objects.filter(executed_at__isnull=True, scheduled_at__lte=now)
+                # Skipped rather than marked executed, so a reactivated organization's schedules resume.
+                .exclude(team__organization__is_active=False)
+                .exclude(_PAUSED)
+                .annotate(
+                    team_position=Window(
+                        RowNumber(), partition_by=[F("team_id")], order_by=[F("scheduled_at").asc(), F("id").asc()]
+                    )
+                )
+                .order_by("team_position", "scheduled_at", "id")
+                .values("id")[:BATCH_SIZE]
+            )
             scheduled_changes = (
                 # Scope the row lock to the ScheduledChange rows only (of=("self",)) — a bare
                 # select_related would widen select_for_update's lock to the joined change_request /
                 # created_by rows, adding contention with the approve flow that mutates ChangeRequest.
+                # Postgres refuses FOR UPDATE in a query with a window function, so the lock is taken
+                # here and the window function stays in the batch_ids subquery.
                 ScheduledChange.objects.select_for_update(nowait=True, of=("self",))
                 # No select_related("change_request"): apply_gated_scheduled_change always re-fetches
                 # the bound CR under select_for_update (the prefetched copy can be stale), and the
                 # rest of the loop only reads change_request_id — a local column needing no join.
                 .select_related("created_by")
-                .filter(
-                    executed_at__isnull=True,
-                    scheduled_at__lte=timezone.now(),
-                )
-                # Skipped rather than marked executed, so a reactivated organization's schedules resume.
-                .exclude(team__organization__is_active=False)
-                .order_by("scheduled_at")[:10000]
+                # When another transaction commits a change to a selected row after this statement starts,
+                # Postgres re-checks the new row version against this WHERE clause but not against the
+                # subquery. The due and paused conditions repeat here so that such a row is dropped.
+                .filter(id__in=batch_ids, executed_at__isnull=True, scheduled_at__lte=now)
+                .exclude(_PAUSED)
+                .order_by("scheduled_at", "id")
             )
 
             for scheduled_change in scheduled_changes:
-                # Skip paused recurring schedules (is_recurring=false but has a recurrence config).
-                # A schedule is paused when is_recurring is false yet it still carries either a
-                # recurrence_interval or a cron_expression — the config is retained so it can be resumed.
                 has_recurrence_config = scheduled_change.recurrence_interval or scheduled_change.cron_expression
-                is_paused = not scheduled_change.is_recurring and has_recurrence_config
-                if is_paused:
-                    continue
 
                 # Skip recurring schedules that have passed their end_date without executing.
                 # This prevents a stale schedule from firing one last time after the window has closed.
@@ -328,8 +352,9 @@ def process_scheduled_changes() -> None:
                                 # second schedule, or an immediate edit awaiting approval), so this
                                 # occurrence can't be given its own gate yet. Defer instead of
                                 # advancing: advancing would require either a fresh CR (which the
-                                # conflict forbids) or a null binding, and a null binding dispatches
-                                # the next fire ungated — the exact bypass this gating closes. Leave
+                                # conflict forbids) or a null binding. apply_gated_scheduled_change
+                                # skips an unbound change that a policy gates, so a null binding
+                                # would drop the next occurrence without a chance of approval. Leave
                                 # the row untouched (scheduled_at unchanged) so the next sweep
                                 # re-gates it, and don't route through the failure handler, so a
                                 # transient duplicate doesn't retry the schedule to exhaustion and

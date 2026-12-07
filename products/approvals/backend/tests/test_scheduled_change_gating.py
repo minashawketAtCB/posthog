@@ -11,7 +11,7 @@ from django.utils import timezone
 from parameterized import parameterized
 
 from posthog.constants import AvailableFeature
-from posthog.models import User
+from posthog.models import Organization, Team, User
 from posthog.tasks.process_scheduled_changes import process_scheduled_changes
 
 from products.access_control.backend.facade.testing import (
@@ -709,6 +709,40 @@ class TestScheduledChangeGating(APIBaseTest):
             approver_config={"quorum": 1, "users": [self.user.id]},
             created_by=self.user,
         )
+
+    @patch("posthog.tasks.process_scheduled_changes.BATCH_SIZE", 2)
+    def test_deferred_recurring_schedules_do_not_hold_back_other_projects(self, _mock_enabled):
+        # Each unbound recurring enable is gated against the disabled flag, and the pending CR of the
+        # later schedule makes its re-gate raise ApprovalRequired, so the rows stay due.
+        self._enable_policy()
+        flag = self._disabled_flag()
+        self._schedule(flag, {"operation": "update_status", "value": True}, timezone.now() + timedelta(hours=1))
+        deferred = [self._recurring_enable_schedule(flag, gated=False) for _ in range(2)]
+
+        other_org = Organization.objects.create(name="Other Org")
+        other_team = Team.objects.create(organization=other_org, name="Other Team")
+        other_user = User.objects.create_and_join(other_org, "other@example.com", "password123")
+        other_flag = FeatureFlag.objects.create(
+            team=other_team, key="other-flag", filters={"groups": []}, active=False, created_by=other_user
+        )
+        ScheduledChange.objects.create(
+            team=other_team,
+            record_id=str(other_flag.id),
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=timezone.now() - timedelta(seconds=10),
+            created_by=other_user,
+        )
+
+        process_scheduled_changes()
+
+        other_flag.refresh_from_db()
+        assert other_flag.active is True
+        deferred[0].refresh_from_db()
+        assert deferred[0].executed_at is None
+        assert deferred[0].scheduled_at < timezone.now()
+        assert deferred[0].failure_count == 0
+        assert deferred[0].failure_reason is None
 
     def test_regate_recurring_binds_fresh_cr_when_policy_applies(self, _mock_enabled):
         # regate_recurring_scheduled_change re-evaluates the flag's current state for the next

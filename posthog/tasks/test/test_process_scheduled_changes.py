@@ -1551,6 +1551,67 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertIsNone(scheduled_change.last_executed_at)
         self.assertEqual(feature_flag.active, True)  # Unchanged
 
+    @parameterized.expand(
+        [
+            ("paused_interval", {"recurrence_interval": "daily"}),
+            ("paused_cron", {"cron_expression": "0 9 * * *"}),
+        ]
+    )
+    @patch("posthog.tasks.process_scheduled_changes.BATCH_SIZE", 2)
+    def test_paused_schedules_do_not_hold_back_later_changes(self, _name: str, recurrence: dict[str, str]) -> None:
+        paused_flag = FeatureFlag.objects.create(
+            name="Paused Flag", key="paused-flag", active=True, filters={"groups": []}, team=self.team
+        )
+        for _ in range(2):
+            ScheduledChange.objects.create(
+                team=self.team,
+                record_id=paused_flag.id,
+                model_name="FeatureFlag",
+                payload={"operation": "update_status", "value": False},
+                scheduled_at=datetime.now(UTC) - timedelta(days=30),
+                is_recurring=False,
+                **recurrence,
+            )
+        later_flag = FeatureFlag.objects.create(
+            name="Later Flag", key="later-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        ScheduledChange.objects.create(
+            team=self.team,
+            record_id=later_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=30),
+        )
+
+        process_scheduled_changes()
+
+        later_flag.refresh_from_db()
+        paused_flag.refresh_from_db()
+        self.assertTrue(later_flag.active)
+        self.assertTrue(paused_flag.active)
+
+    @parameterized.expand([("blank_interval", {"recurrence_interval": ""}), ("blank_cron", {"cron_expression": ""})])
+    def test_one_time_change_with_blank_recurrence_fields_executes(self, _name: str, blank: dict[str, str]) -> None:
+        feature_flag = FeatureFlag.objects.create(
+            name="Blank Flag", key="blank-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        scheduled_change = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=feature_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=30),
+            is_recurring=False,
+            **blank,
+        )
+
+        process_scheduled_changes()
+
+        feature_flag.refresh_from_db()
+        scheduled_change.refresh_from_db()
+        self.assertTrue(feature_flag.active)
+        self.assertIsNotNone(scheduled_change.executed_at)
+
     @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_recurring_schedule_executes_multiple_times(self) -> None:
         """Recurring schedule should execute each time its scheduled_at is due."""
