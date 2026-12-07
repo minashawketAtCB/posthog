@@ -85,6 +85,10 @@ import {
 } from '~/types'
 
 import { hogFunctionTemplatesRetrieve } from 'products/cdp/frontend/generated/api'
+import type {
+    HogFunctionAllowedHiddenPropertyApi,
+    HogFunctionHiddenPropertiesApi,
+} from 'products/cdp/frontend/generated/api.schemas'
 import { asDisplay } from 'products/persons/frontend/person-utils'
 import { destinationWorkflowSuggestionLogic } from 'products/workflows/frontend/DestinationWorkflowSuggestion/destinationWorkflowSuggestionLogic'
 import { workflowEventsFromFilters } from 'products/workflows/frontend/DestinationWorkflowSuggestion/messagingDestinations'
@@ -101,6 +105,8 @@ import {
 import { MatchingFiltersInput, matchingFiltersToPropertyGroup } from '../filters/matchingFilters'
 import { performWideEventsQueryInTwoPhases } from '../sampleEventsQuery'
 import { eventToHogFunctionContextId } from '../sub-templates/sub-templates'
+import { allowedHiddenPropertiesForCopy, hiddenPropertiesSaveDisabledReason } from './hiddenPropertiesUtils'
+import { hogFunctionHiddenPropertiesLogic } from './hogFunctionHiddenPropertiesLogic'
 import { SAMPLE_GLOBALS_CONTEXTS } from './sampleGlobalsContexts'
 
 export interface HogFunctionConfigurationLogicProps {
@@ -420,6 +426,9 @@ export interface hogFunctionConfigurationLogicValues {
     currentProjectId: number | null // projectLogic
     currentTeam: TeamPublicType | TeamType | null // teamLogic
     hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean // userLogic
+    hiddenProperties: HogFunctionHiddenPropertiesApi | null // hogFunctionHiddenPropertiesLogic
+    hiddenPropertiesLoading: boolean // hogFunctionHiddenPropertiesLogic
+    hiddenFromYou: HogFunctionAllowedHiddenPropertyApi[] // hogFunctionHiddenPropertiesLogic
     baseEventsQuery: EventsQuery | null
     canEditSource: boolean
     canLoadSampleGlobals: boolean
@@ -478,6 +487,7 @@ export interface hogFunctionConfigurationLogicValues {
     showEventsList: boolean
     showExpectedVolume: boolean
     showFilters: boolean
+    hiddenPropertiesDisabledReason: string | undefined
     showSource: boolean
     showTesting: boolean
     sourceUsesEvents: boolean
@@ -930,6 +940,13 @@ export interface hogFunctionConfigurationLogicMeta {
             contextId: HogFunctionConfigurationContextId
         ) => boolean
         showFilters: (type: HogFunctionTypeType) => boolean
+        hiddenPropertiesDisabledReason: (
+            type: HogFunctionTypeType,
+            configuration: HogFunctionConfigurationType,
+            hogFunction: HogFunctionType | null,
+            hiddenProperties: HogFunctionHiddenPropertiesApi | null,
+            hiddenPropertiesLoading: boolean
+        ) => string | undefined
         showExpectedVolume: (type: HogFunctionTypeType, sourceUsesEvents: boolean) => boolean
         canEditSource: (
             type: HogFunctionTypeType,
@@ -975,6 +992,8 @@ export const hogFunctionConfigurationLogic = kea<hogFunctionConfigurationLogicTy
             ['integrations'],
             destinationWorkflowSuggestionLogic,
             ['shouldSuggestWorkflow'],
+            hogFunctionHiddenPropertiesLogic,
+            ['hiddenProperties', 'hiddenPropertiesLoading', 'hiddenFromYou'],
         ],
         actions: [destinationWorkflowSuggestionLogic, ['openSuggestion']],
     })),
@@ -2054,6 +2073,24 @@ export const hogFunctionConfigurationLogic = kea<hogFunctionConfigurationLogicTy
             },
         ],
 
+        hiddenPropertiesDisabledReason: [
+            (s) => [s.type, s.configuration, s.hogFunction, s.hiddenProperties, s.hiddenPropertiesLoading],
+            (
+                type: HogFunctionTypeType,
+                configuration: HogFunctionConfigurationType,
+                hogFunction: HogFunctionType | null,
+                hiddenProperties: HogFunctionHiddenPropertiesApi | null,
+                hiddenPropertiesLoading: boolean
+            ): string | undefined =>
+                hiddenPropertiesSaveDisabledReason(
+                    type,
+                    configuration.allowed_hidden_properties,
+                    !hogFunction,
+                    hiddenProperties,
+                    hiddenPropertiesLoading
+                ),
+        ],
+
         canLoadSampleGlobals: [
             (s) => [s.lastEventQuery, s.contextId],
             (lastEventQuery: EventsQuery | null, contextId: HogFunctionConfigurationContextId) => {
@@ -2271,6 +2308,10 @@ export const hogFunctionConfigurationLogic = kea<hogFunctionConfigurationLogicTy
                     mappings: copiedMappings?.map((mapping) => mapping.config) ?? copied.config.mappings,
                     name: `${values.configuration.name} (copy)`,
                     enabled: droppedSecrets ? false : copied.config.enabled,
+                    allowed_hidden_properties: allowedHiddenPropertiesForCopy(
+                        values.configuration.allowed_hidden_properties,
+                        values.hiddenFromYou
+                    ),
                 }
                 // TODO: What to do if no template?
                 const originalTemplate = values.hogFunction.template!
