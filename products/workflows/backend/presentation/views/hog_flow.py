@@ -817,6 +817,9 @@ def _strip_conversion_compiled_code(conversion: Any) -> None:
     if isinstance(conversion.get("filters"), list):
         for property_filter in conversion["filters"]:
             strip_compiled_filter_keys(property_filter)
+    else:
+        # The older goal shape keeps one filters object, which the save moves into the goal's events.
+        strip_compiled_filter_keys(conversion.get("filters"))
     if isinstance(conversion.get("events"), list):
         for entry in conversion["events"]:
             if isinstance(entry, dict):
@@ -8023,8 +8026,8 @@ class HogFlowViewSet(
         return template
 
     def _checked_test_configuration(self, content: dict[str, Any], hog_flow: WorkflowEditState) -> dict[str, Any]:
-        # A draft, approved proposal or restored revision stored before saves dropped a client's compiled code can
-        # still hold it. Validating it again like a draft save compiles it on the server before the worker sees it.
+        # A stored draft, approved proposal or restored revision can hold compiled code a client sent. Validating it
+        # again like a draft save compiles it on the server before the worker sees it.
         context = {**self.get_serializer_context(), "instance": hog_flow, "is_draft": True}
         context.pop("event_source", None)
         serializer = HogFlowTestConfigurationSerializer(data=content, context=context, partial=True)

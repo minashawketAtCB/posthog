@@ -199,9 +199,24 @@ FLOW_FIELDS: dict[str, Callable[[bool], dict[str, Any]]] = {
     ),
 }
 
+# The older A/B goal shape: one filters object instead of a list, which the save moves into the goal's events.
+STEP_SHAPES: dict[str, Callable[[bool], dict[str, Any]]] = {
+    "ab_test_goal_filters_object": lambda valid: _flow(
+        _event_trigger(),
+        _step(
+            "ab_test",
+            {
+                "arms": [{"key": "control", "weight": 50}, {"key": "challenger", "weight": 50}],
+                "metric": "conversion",
+                "goal": {"window": "1d", "filters": _filters(True)},
+            },
+        ),
+    ),
+}
+
 PATHS = {
     **{f"trigger_{name}": build for name, build in TRIGGERS.items()},
-    **{f"step_{name}": build for name, build in STEPS.items()},
+    **{f"step_{name}": build for name, build in {**STEPS, **STEP_SHAPES}.items()},
     **FLOW_FIELDS,
 }
 
@@ -337,7 +352,7 @@ class TestHogFlowClientCompiledCode(APIBaseTest):
         _assert_no_client_code(self._sent_to_cdp(flow_id, {"use_draft": True}))
 
     def _planted_content(self) -> dict[str, Any]:
-        # Content a save before the strip shipped could have stored as sent.
+        # Content stored as a client sent it, compiled code included.
         return {
             "actions": [
                 _step("trigger", _event_trigger(client_code=True)),
