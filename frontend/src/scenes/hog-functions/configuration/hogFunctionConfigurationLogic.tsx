@@ -421,14 +421,14 @@ export function mightDropEvents(code: string): boolean {
 export interface hogFunctionConfigurationLogicValues {
     shouldSuggestWorkflow: (template: HogFunctionTemplateType) => boolean // destinationWorkflowSuggestionLogic
     groupTypes: Map<GroupTypeIndex, GroupType> // groupsModel
+    hiddenFromYou: HogFunctionAllowedHiddenPropertyApi[] // hogFunctionHiddenPropertiesLogic
+    hiddenProperties: HogFunctionHiddenPropertiesApi | null // hogFunctionHiddenPropertiesLogic
+    hiddenPropertiesLoading: boolean // hogFunctionHiddenPropertiesLogic
     integrations: IntegrationType[] | null // integrationsLogic
     currentProject: ProjectType | null // projectLogic
     currentProjectId: number | null // projectLogic
     currentTeam: TeamPublicType | TeamType | null // teamLogic
     hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean // userLogic
-    hiddenProperties: HogFunctionHiddenPropertiesApi | null // hogFunctionHiddenPropertiesLogic
-    hiddenPropertiesLoading: boolean // hogFunctionHiddenPropertiesLogic
-    hiddenFromYou: HogFunctionAllowedHiddenPropertyApi[] // hogFunctionHiddenPropertiesLogic
     baseEventsQuery: EventsQuery | null
     canEditSource: boolean
     canLoadSampleGlobals: boolean
@@ -451,6 +451,7 @@ export interface hogFunctionConfigurationLogicValues {
     flagCallsOutsideEvents: PropertyGroupFilter | null
     hasGroupsAddon: boolean
     hasHadSubmissionErrors: boolean
+    hiddenPropertiesDisabledReason: string | undefined
     hogFunction: HogFunctionType | null
     hogFunctionLoading: boolean
     inputFormErrors: Record<string, string> | null
@@ -487,7 +488,6 @@ export interface hogFunctionConfigurationLogicValues {
     showEventsList: boolean
     showExpectedVolume: boolean
     showFilters: boolean
-    hiddenPropertiesDisabledReason: string | undefined
     showSource: boolean
     showTesting: boolean
     sourceUsesEvents: boolean
@@ -935,11 +935,6 @@ export interface hogFunctionConfigurationLogicMeta {
             newInputs: CyclotronJobInputSchemaType[]
             oldInputs: CyclotronJobInputSchemaType[]
         } | null
-        canLoadSampleGlobals: (
-            lastEventQuery: EventsQuery | null,
-            contextId: HogFunctionConfigurationContextId
-        ) => boolean
-        showFilters: (type: HogFunctionTypeType) => boolean
         hiddenPropertiesDisabledReason: (
             type: HogFunctionTypeType,
             configuration: HogFunctionConfigurationType,
@@ -947,6 +942,11 @@ export interface hogFunctionConfigurationLogicMeta {
             hiddenProperties: HogFunctionHiddenPropertiesApi | null,
             hiddenPropertiesLoading: boolean
         ) => string | undefined
+        canLoadSampleGlobals: (
+            lastEventQuery: EventsQuery | null,
+            contextId: HogFunctionConfigurationContextId
+        ) => boolean
+        showFilters: (type: HogFunctionTypeType) => boolean
         showExpectedVolume: (type: HogFunctionTypeType, sourceUsesEvents: boolean) => boolean
         canEditSource: (
             type: HogFunctionTypeType,
