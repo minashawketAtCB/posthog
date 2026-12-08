@@ -3734,7 +3734,7 @@ class FeatureFlagSerializer(
             ) from exc
 
     def _validate_flag_reference(
-        self, flag_reference, *, required: bool, stored: bool = False
+        self, flag_reference: JsonValue, *, required: bool, stored: bool = False
     ) -> Optional[FeatureFlag]:
         """Validate a flag reference and return the referenced flag.
 
@@ -3798,7 +3798,7 @@ class FeatureFlagSerializer(
 
     def _extract_flag_dependencies(
         self,
-        filters,
+        filters: dict,
         *,
         added_ids: AbstractSet[int] = frozenset(),
         stored_references: AbstractSet[str] = frozenset(),
@@ -3822,8 +3822,6 @@ class FeatureFlagSerializer(
                 flag = resolved.get(flag_id) if flag_id is not None else None
                 if flag is None and (required or stored or flag_id not in resolved):
                     flag = self._validate_flag_reference(flag_reference, required=required, stored=stored)
-                    # A direct reference that finds no readable flag follows its own rules. Other references reuse
-                    # only a flag that it found.
                     if flag_id is not None and (flag is not None or not (required or stored)):
                         resolved[flag_id] = flag
                 if flag is not None:
@@ -3852,7 +3850,7 @@ class FeatureFlagSerializer(
                 code="too_many_flag_dependencies",
             )
 
-    def _check_flag_circular_dependencies(self, filters):
+    def _check_flag_circular_dependencies(self, filters: dict) -> None:
         """Check for circular dependencies in feature flag conditions."""
 
         current_flag_key = getattr(self.instance, "key", None) if self.instance else self.initial_data.get("key")
@@ -3865,8 +3863,6 @@ class FeatureFlagSerializer(
         added_ids = set(flag_dependency_ids(filters)) - set(flag_dependency_ids(stored_filters))
         project_flags = FeatureFlag.objects.filter(team__project_id=self.context["project_id"])
 
-        # The walk loads each unchecked row once and shares it across parents. It also reuses the rows that the readable
-        # path cached in `resolved`, so a dense graph below a hidden flag holds one copy of each flag's filters.
         unchecked_rows: dict[int, Optional[FeatureFlag]] = {}
 
         def unchecked_dependencies(flag_filters: dict, checked_keys: AbstractSet[str]) -> dict[str, FeatureFlag]:
