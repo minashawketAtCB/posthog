@@ -40,7 +40,7 @@ MAX_CATCHUP_ITERATIONS = 1000
 BATCH_SIZE = 10000
 
 # A paused schedule has is_recurring false and keeps its recurrence config so that it can resume.
-# It stays due while paused, so the sweep does not select it. A blank string counts as no config.
+# The sweep leaves it out because a paused schedule stays due. A blank string counts as no config.
 _PAUSED = Q(is_recurring=False) & (
     (Q(recurrence_interval__isnull=False) & ~Q(recurrence_interval=""))
     | (Q(cron_expression__isnull=False) & ~Q(cron_expression=""))
@@ -202,12 +202,11 @@ def process_scheduled_changes() -> None:
             # is selected again by the next sweep. Each project's oldest due row is taken before any
             # project's second row. So one project's rows that stay due cannot hold back another
             # project's oldest due row unless BATCH_SIZE other projects also have due rows.
-            now = timezone.now()
+            due = Q(executed_at__isnull=True, scheduled_at__lte=timezone.now()) & ~_PAUSED
             batch_ids = (
-                ScheduledChange.objects.filter(executed_at__isnull=True, scheduled_at__lte=now)
+                ScheduledChange.objects.filter(due)
                 # Skipped rather than marked executed, so a reactivated organization's schedules resume.
                 .exclude(team__organization__is_active=False)
-                .exclude(_PAUSED)
                 .annotate(
                     team_position=Window(
                         RowNumber(), partition_by=[F("team_id")], order_by=[F("scheduled_at").asc(), F("id").asc()]
@@ -220,8 +219,8 @@ def process_scheduled_changes() -> None:
                 # Scope the row lock to the ScheduledChange rows only (of=("self",)) — a bare
                 # select_related would widen select_for_update's lock to the joined change_request /
                 # created_by rows, adding contention with the approve flow that mutates ChangeRequest.
-                # Postgres refuses FOR UPDATE in a query with a window function, so the lock is taken
-                # here and the window function stays in the batch_ids subquery.
+                # Postgres refuses FOR UPDATE in a query that has a window function. This query takes the
+                # lock, and the batch_ids subquery holds the window function.
                 ScheduledChange.objects.select_for_update(nowait=True, of=("self",))
                 # No select_related("change_request"): apply_gated_scheduled_change always re-fetches
                 # the bound CR under select_for_update (the prefetched copy can be stale), and the
@@ -229,9 +228,8 @@ def process_scheduled_changes() -> None:
                 .select_related("created_by")
                 # When another transaction commits a change to a selected row after this statement starts,
                 # Postgres re-checks the new row version against this WHERE clause but not against the
-                # subquery. The due and paused conditions repeat here so that such a row is dropped.
-                .filter(id__in=batch_ids, executed_at__isnull=True, scheduled_at__lte=now)
-                .exclude(_PAUSED)
+                # subquery. The due condition repeats here so that this query drops such a row.
+                .filter(due, id__in=batch_ids)
                 .order_by("scheduled_at", "id")
             )
 
@@ -249,10 +247,10 @@ def process_scheduled_changes() -> None:
                 orphaned_target = False
                 error: Exception | None = None
                 try:
-                    # Each row runs in a savepoint. A database error aborts the transaction, so the savepoint
-                    # rolls back the row's writes and the sweep goes on to the next row. Any other error keeps
-                    # the row's writes, because some of them record the failure, such as a change request
-                    # that apply_change_request marks FAILED before it raises.
+                    # Each row runs in a savepoint. A database error aborts the transaction. The savepoint then
+                    # rolls back the row's writes, and the sweep goes on to the next row. Any other error keeps
+                    # the row's writes because some of them record the failure. For example,
+                    # apply_change_request marks a change request FAILED before it raises.
                     with transaction.atomic():
                         try:
                             # Execute the change on the model instance
@@ -279,10 +277,7 @@ def process_scheduled_changes() -> None:
 
                             # Handle recurring vs one-time schedules.
                             # A recurring schedule uses either a cron expression or a fixed recurrence interval.
-                            is_recurring_schedule = scheduled_change.is_recurring and (
-                                scheduled_change.cron_expression or scheduled_change.recurrence_interval
-                            )
-                            if is_recurring_schedule:
+                            if scheduled_change.is_recurring and has_recurrence_config:
                                 # Compute next run time, handling delayed execution
                                 cron_expr = scheduled_change.cron_expression
                                 interval = scheduled_change.recurrence_interval
@@ -391,14 +386,14 @@ def process_scheduled_changes() -> None:
                                 # while executed_at=NULL (schedule still active).
                                 scheduled_change.executed_at = timezone.now()
                                 scheduled_change.save()
+                        except DatabaseError:
+                            raise
                         except Exception as exc:
                             error = exc
-                            if isinstance(exc, DatabaseError):
-                                raise
                 except DatabaseError as exc:
                     # When code in the row catches a database error and raises another error, the transaction
-                    # stays aborted. Leaving the savepoint then raises a database error, and the first error
-                    # is the one recorded.
+                    # stays aborted. Leaving the savepoint then raises a database error. The handler records
+                    # the first error.
                     error = error or exc
                 if error is None:
                     continue

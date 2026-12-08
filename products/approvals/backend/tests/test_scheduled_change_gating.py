@@ -712,8 +712,8 @@ class TestScheduledChangeGating(APIBaseTest):
 
     @patch("posthog.tasks.process_scheduled_changes.BATCH_SIZE", 2)
     def test_deferred_recurring_schedules_do_not_hold_back_other_projects(self, _mock_enabled):
-        # Each unbound recurring enable is gated against the disabled flag, and the pending CR of the
-        # later schedule makes its re-gate raise ApprovalRequired, so the rows stay due.
+        # A policy gates each unbound recurring enable because the flag is disabled. The pending CR of the
+        # future schedule makes each re-gate raise ApprovalRequired. The rows therefore stay due.
         self._enable_policy()
         flag = self._disabled_flag()
         self._schedule(flag, {"operation": "update_status", "value": True}, timezone.now() + timedelta(hours=1))
@@ -738,11 +738,12 @@ class TestScheduledChangeGating(APIBaseTest):
 
         other_flag.refresh_from_db()
         assert other_flag.active is True
-        deferred[0].refresh_from_db()
-        assert deferred[0].executed_at is None
-        assert deferred[0].scheduled_at < timezone.now()
-        assert deferred[0].failure_count == 0
-        assert deferred[0].failure_reason is None
+        for row in deferred:
+            row.refresh_from_db()
+            assert row.executed_at is None
+            assert row.scheduled_at < timezone.now()
+            assert row.failure_count == 0
+            assert row.failure_reason is None
 
     def test_regate_recurring_binds_fresh_cr_when_policy_applies(self, _mock_enabled):
         # regate_recurring_scheduled_change re-evaluates the flag's current state for the next

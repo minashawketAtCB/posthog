@@ -1069,6 +1069,12 @@
   FROM "posthog_scheduledchange"
   LEFT OUTER JOIN "posthog_user" ON ("posthog_scheduledchange"."created_by_id" = "posthog_user"."id")
   WHERE ("posthog_scheduledchange"."executed_at" IS NULL
+         AND "posthog_scheduledchange"."scheduled_at" <= '2023-12-21 09:00:00+00:00'::timestamptz
+         AND NOT (NOT "posthog_scheduledchange"."is_recurring"
+                  AND (("posthog_scheduledchange"."recurrence_interval" IS NOT NULL
+                        AND NOT ("posthog_scheduledchange"."recurrence_interval" = ''))
+                       OR ("posthog_scheduledchange"."cron_expression" IS NOT NULL
+                           AND NOT ("posthog_scheduledchange"."cron_expression" = ''))))
          AND "posthog_scheduledchange"."id" IN
            (SELECT "U0"."id" AS "id"
             FROM "posthog_scheduledchange" "U0"
@@ -1076,23 +1082,17 @@
             INNER JOIN "posthog_organization" "U2" ON ("U1"."organization_id" = "U2"."id")
             WHERE ("U0"."executed_at" IS NULL
                    AND "U0"."scheduled_at" <= '2023-12-21 09:00:00+00:00'::timestamptz
-                   AND NOT (NOT "U2"."is_active"
-                            AND "U2"."is_active" IS NOT NULL)
                    AND NOT (NOT "U0"."is_recurring"
                             AND (("U0"."recurrence_interval" IS NOT NULL
                                   AND NOT ("U0"."recurrence_interval" = ''))
                                  OR ("U0"."cron_expression" IS NOT NULL
-                                     AND NOT ("U0"."cron_expression" = '')))))
+                                     AND NOT ("U0"."cron_expression" = ''))))
+                   AND NOT (NOT "U2"."is_active"
+                            AND "U2"."is_active" IS NOT NULL))
             ORDER BY ROW_NUMBER() OVER (PARTITION BY "U0"."team_id"
                                         ORDER BY "U0"."scheduled_at" ASC, "U0"."id" ASC) ASC, "U0"."scheduled_at" ASC,
                                                                                               1 ASC
-            LIMIT 10000)
-         AND "posthog_scheduledchange"."scheduled_at" <= '2023-12-21 09:00:00+00:00'::timestamptz
-         AND NOT (NOT "posthog_scheduledchange"."is_recurring"
-                  AND (("posthog_scheduledchange"."recurrence_interval" IS NOT NULL
-                        AND NOT ("posthog_scheduledchange"."recurrence_interval" = ''))
-                       OR ("posthog_scheduledchange"."cron_expression" IS NOT NULL
-                           AND NOT ("posthog_scheduledchange"."cron_expression" = '')))))
+            LIMIT 10000))
   ORDER BY "posthog_scheduledchange"."scheduled_at" ASC,
            "posthog_scheduledchange"."id" ASC
   FOR
