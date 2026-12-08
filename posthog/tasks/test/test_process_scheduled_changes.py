@@ -5,7 +5,7 @@ import tempfile
 import zoneinfo
 import importlib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -14,7 +14,7 @@ import time_machine
 from posthog.test.base import APIBaseTest, QueryMatchingTest, snapshot_postgres_queries
 from unittest.mock import patch
 
-from django.db import DatabaseError, connection, router
+from django.db import DatabaseError, connection, router, transaction
 from django.test import SimpleTestCase
 
 from parameterized import parameterized
@@ -311,6 +311,13 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         [
             ("dispatch_raises", "dispatch", "raised", "DataError", False),
             ("dispatch_replaces_the_error", "dispatch", "replaced_by_another_error", "ValueError", False),
+            (
+                "dispatch_replaces_a_failed_orm_write",
+                "dispatch",
+                "orm_write_replaced_by_another_error",
+                "ValueError",
+                False,
+            ),
             ("completing_save_raises", "completing_save", "raised", "DataError", False),
             ("expired_schedule_save_raises", "expired_schedule_save", "raised", "DataError", False),
         ]
@@ -329,8 +336,14 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
 
         def abort_transaction() -> None:
             try:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT 1 / 0")
+                # A failed ORM write marks the savepoint for rollback, and a raw cursor error does not.
+                with (
+                    transaction.mark_for_rollback_on_error()
+                    if how == "orm_write_replaced_by_another_error"
+                    else nullcontext()
+                ):
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT 1 / 0")
             except DatabaseError:
                 if how == "raised":
                     raise

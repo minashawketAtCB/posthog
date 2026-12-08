@@ -61,3 +61,18 @@ def test_capture_exception_logs_the_traceback_of_the_error_it_is_given():
         capture_exception(error)
 
     assert mock_get_logger.return_value.exception.call_args.kwargs["exc_info"] is error
+
+
+def test_capture_exception_keeps_the_active_traceback_for_an_unraised_error():
+    with (
+        mock.patch("posthog.clickhouse.query_tagging.get_query_tags") as mock_tags,
+        mock.patch("posthoganalytics.api_key", None),
+        mock.patch("structlog.get_logger") as mock_get_logger,
+    ):
+        mock_tags.return_value.model_dump.return_value = {}
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            capture_exception(Exception("Wrapped: boom"))
+
+    assert mock_get_logger.return_value.exception.call_args.kwargs["exc_info"] is True

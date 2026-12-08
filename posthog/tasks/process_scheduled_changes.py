@@ -446,6 +446,9 @@ def process_scheduled_changes() -> None:
                             raise
                         except Exception as exc:
                             error = exc
+                            # A failed ORM write marks the savepoint for rollback. Leaving it then rolls back
+                            # without raising.
+                            rolled_back = transaction.get_rollback()
                 except DatabaseError as exc:
                     # When code in the row catches a database error and raises another error, the transaction
                     # stays aborted. Leaving the savepoint then raises a database error. The handler records
