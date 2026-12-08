@@ -14,6 +14,7 @@ import time_machine
 from posthog.test.base import APIBaseTest, QueryMatchingTest, snapshot_postgres_queries
 from unittest.mock import patch
 
+from django.db import DatabaseError, connection
 from django.test import SimpleTestCase
 
 from parameterized import parameterized
@@ -286,6 +287,78 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert failing.executed_at is not None
         assert applying.failure_reason is None
         assert applying.executed_at is not None
+
+    @parameterized.expand(
+        [
+            ("dispatch_raises", "dispatch", "raised", "DataError", False),
+            ("dispatch_replaces_the_error", "dispatch", "replaced_by_another_error", "ValueError", True),
+            ("completing_save_raises", "completing_save", "raised", "DataError", False),
+        ]
+    )
+    def test_a_database_error_fails_its_row_without_blocking_the_batch(
+        self, _name: str, where: str, how: str, error_type: str, permanent: bool
+    ) -> None:
+        broken_flag = FeatureFlag.objects.create(
+            name="broken", key="broken-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        other_flag = FeatureFlag.objects.create(
+            name="other", key="other-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        failing = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=broken_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=60)),
+        )
+        applying = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=other_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=30)),
+        )
+        dispatch = FeatureFlag.scheduled_changes_dispatcher
+        save = ScheduledChange.save
+
+        def abort_transaction() -> None:
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT 1 / 0")
+            except DatabaseError:
+                if how == "raised":
+                    raise
+                raise ValueError("Invalid payload")
+
+        def dispatch_or_abort(flag: FeatureFlag, *args: Any, **kwargs: Any) -> None:
+            if flag.id == broken_flag.id:
+                abort_transaction()
+            return dispatch(flag, *args, **kwargs)
+
+        def save_or_abort(row: ScheduledChange, *args: Any, **kwargs: Any) -> None:
+            # Only the save that completes the row fails. The save that records the failure goes through.
+            if row.id == failing.id and row.executed_at is not None and row.failure_reason is None:
+                abort_transaction()
+            return save(row, *args, **kwargs)
+
+        if where == "dispatch":
+            failure = patch.object(
+                FeatureFlag, "scheduled_changes_dispatcher", autospec=True, side_effect=dispatch_or_abort
+            )
+        else:
+            failure = patch.object(ScheduledChange, "save", autospec=True, side_effect=save_or_abort)
+        with failure:
+            process_scheduled_changes()
+
+        other_flag.refresh_from_db()
+        failing.refresh_from_db()
+        applying.refresh_from_db()
+        assert other_flag.active is True
+        assert applying.executed_at is not None
+        assert failing.failure_reason is not None
+        assert json.loads(failing.failure_reason)["error_type"] == error_type
+        assert failing.failure_count == 1
+        assert (failing.executed_at is not None) is permanent
 
     @parameterized.expand(
         [

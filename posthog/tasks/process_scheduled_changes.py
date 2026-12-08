@@ -6,7 +6,7 @@ from datetime import UTC, datetime, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db import IntegrityError, OperationalError, transaction
+from django.db import DatabaseError, IntegrityError, OperationalError, transaction
 from django.db.models import F, Q, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
@@ -247,218 +247,242 @@ def process_scheduled_changes() -> None:
                     continue
 
                 orphaned_target = False
+                error: Exception | None = None
                 try:
-                    # Execute the change on the model instance
-                    model = models[scheduled_change.model_name]
-                    try:
-                        instance = model.objects.get(id=scheduled_change.record_id, team_id=scheduled_change.team_id)
-                    except ObjectDoesNotExist:
-                        orphaned_target = True
-                        raise
-
-                    # Approval-aware dispatch: a scheduled change whose payload flips a policy-gated
-                    # field carries a bound ChangeRequest created at scheduling time. We only apply
-                    # it through the approved path once that CR is approved; if it is still pending
-                    # when the fire window closes, the CR is expired and the change is skipped. An
-                    # unbound (ungated) change dispatches through the serializer as before.
-                    if apply_gated_scheduled_change(scheduled_change, instance):
-                        instance.scheduled_changes_dispatcher(
-                            scheduled_change.payload,
-                            scheduled_change.created_by,
-                            scheduled_change_id=scheduled_change.id,
-                        )
-
-                    # Handle recurring vs one-time schedules.
-                    # A recurring schedule uses either a cron expression or a fixed recurrence interval.
-                    is_recurring_schedule = scheduled_change.is_recurring and (
-                        scheduled_change.cron_expression or scheduled_change.recurrence_interval
-                    )
-                    if is_recurring_schedule:
-                        # Compute next run time, handling delayed execution
-                        cron_expr = scheduled_change.cron_expression
-                        interval = scheduled_change.recurrence_interval
-                        tz = resolve_schedule_timezone(scheduled_change.timezone)
-
-                        if cron_expr:
-                            next_run = compute_next_run_cron(cron_expr, scheduled_change.scheduled_at, tz)
-                            interval_label = "cron"
-                        else:
-                            assert interval is not None
-                            next_run = compute_next_run(scheduled_change.scheduled_at, interval)
-                            interval_label = interval
-
-                        # If task execution was delayed and next_run is still in the past, skip ahead
-                        # to avoid immediate re-trigger or missed executions piling up
-                        now = timezone.now()
-                        skipped_count = 0
-                        while next_run <= now and skipped_count < MAX_CATCHUP_ITERATIONS:
-                            if cron_expr:
-                                next_run = compute_next_run_cron(cron_expr, next_run, tz)
-                            else:
-                                assert interval is not None
-                                next_run = compute_next_run(next_run, interval)
-                            skipped_count += 1
-
-                        # If we hit the cap and next_run is still in the past, jump directly
-                        # to the first occurrence after now to prevent an infinite re-execution loop.
-                        if next_run <= now:
-                            logger.error(
-                                "Recurring schedule hit catch-up cap; jumping to next occurrence after now",
-                                scheduled_change_id=scheduled_change.id,
-                                skipped_count=skipped_count,
-                                interval=interval_label,
-                            )
-                            if cron_expr:
-                                next_run = compute_next_run_cron(cron_expr, now, tz)
-                            else:
-                                assert interval is not None
-                                next_run = compute_next_run(now, interval)
-
-                        # Log and track if we skipped executions due to delayed processing
-                        # (skipped_count > 1 means we skipped more than just advancing to the next run)
-                        if skipped_count > 1:
-                            missed_count = skipped_count - 1
-                            logger.warning(
-                                "Recurring schedule skipped executions due to delayed processing",
-                                scheduled_change_id=scheduled_change.id,
-                                missed_count=missed_count,
-                                interval=interval_label,
-                                next_run=next_run.isoformat(),
-                            )
-                            SCHEDULED_CHANGE_MISSED_EXECUTIONS.labels(interval=interval_label).inc(missed_count)
-
-                        # Check if end_date has passed - if so, mark as completed
-                        if scheduled_change.end_date and next_run > scheduled_change.end_date:
-                            scheduled_change.executed_at = now
-                            scheduled_change.last_executed_at = now
-                            scheduled_change.save()
-                        else:
-                            # A bound ChangeRequest is single-use; the next occurrence needs its own
-                            # approval. Always re-gate against the flag's current state and rebind
-                            # (None when no policy now applies, so the next fire dispatches ungated).
-                            # Re-gating must run *before* scheduled_at/last_executed_at are written:
-                            #   1. A row born ungated (change_request_id is None, no policy matched at
-                            #      creation) must still be re-evaluated — a policy enabled since then
-                            #      has to gate every future occurrence, so we can't skip re-gating on a
-                            #      null binding.
-                            #   2. Re-gating can raise PolicyConflict; running it first lets that
-                            #      exception propagate before the advanced scheduled_at is persisted, so
-                            #      the failure handler stops advancing the schedule rather than silently
-                            #      skipping the conflicting occurrence.
+                    # Each row runs in a savepoint. A database error aborts the transaction, so the savepoint
+                    # rolls back the row's writes and the sweep goes on to the next row. Any other error keeps
+                    # the row's writes, because some of them record the failure, such as a change request
+                    # that apply_change_request marks FAILED before it raises.
+                    with transaction.atomic():
+                        try:
+                            # Execute the change on the model instance
+                            model = models[scheduled_change.model_name]
                             try:
-                                new_change_request = regate_recurring_scheduled_change(scheduled_change, instance)
-                            except ApprovalRequired:
-                                # A pending/approved CR for the same flag+action already exists (a
-                                # second schedule, or an immediate edit awaiting approval), so this
-                                # occurrence can't be given its own gate yet. Defer instead of
-                                # advancing: advancing would require either a fresh CR (which the
-                                # conflict forbids) or a null binding. apply_gated_scheduled_change
-                                # skips an unbound change that a policy gates, so a null binding
-                                # would drop the next occurrence without a chance of approval. Leave
-                                # the row untouched (scheduled_at unchanged) so the next sweep
-                                # re-gates it, and don't route through the failure handler, so a
-                                # transient duplicate doesn't retry the schedule to exhaustion and
-                                # mark it permanently failed. It self-heals once the conflicting CR
-                                # resolves. PolicyConflict is deliberately not caught — that's a
-                                # genuine, non-transient conflict the failure handler should record.
-                                logger.info(
-                                    "Deferring recurring scheduled change; a conflicting change request is awaiting approval",
+                                instance = model.objects.get(
+                                    id=scheduled_change.record_id, team_id=scheduled_change.team_id
+                                )
+                            except ObjectDoesNotExist:
+                                orphaned_target = True
+                                raise
+
+                            # Approval-aware dispatch: a scheduled change whose payload flips a policy-gated
+                            # field carries a bound ChangeRequest created at scheduling time. We only apply
+                            # it through the approved path once that CR is approved; if it is still pending
+                            # when the fire window closes, the CR is expired and the change is skipped. An
+                            # unbound (ungated) change dispatches through the serializer as before.
+                            if apply_gated_scheduled_change(scheduled_change, instance):
+                                instance.scheduled_changes_dispatcher(
+                                    scheduled_change.payload,
+                                    scheduled_change.created_by,
                                     scheduled_change_id=scheduled_change.id,
                                 )
-                                continue
-                            scheduled_change.change_request = new_change_request
-                            scheduled_change.scheduled_at = next_run
-                            scheduled_change.last_executed_at = now
-                            # A failure of an earlier occurrence does not describe the next one.
-                            scheduled_change.failure_reason = None
-                            scheduled_change.save()
-                    else:
-                        # One-time schedule: mark as completed
-                        # Note: We intentionally don't set last_executed_at for one-time schedules
-                        # because executed_at already serves as the completion timestamp. last_executed_at
-                        # is an audit field for recurring schedules to track "when did the last recurrence run"
-                        # while executed_at=NULL (schedule still active).
-                        scheduled_change.executed_at = timezone.now()
-                        scheduled_change.save()
 
-                except Exception as e:
-                    # Build comprehensive failure context (only info not already in ScheduledChange columns)
-                    failure_context: dict[str, str | int | bool] = {
-                        "error": str(e),
-                        "error_type": e.__class__.__name__,
-                    }
+                            # Handle recurring vs one-time schedules.
+                            # A recurring schedule uses either a cron expression or a fixed recurrence interval.
+                            is_recurring_schedule = scheduled_change.is_recurring and (
+                                scheduled_change.cron_expression or scheduled_change.recurrence_interval
+                            )
+                            if is_recurring_schedule:
+                                # Compute next run time, handling delayed execution
+                                cron_expr = scheduled_change.cron_expression
+                                interval = scheduled_change.recurrence_interval
+                                tz = resolve_schedule_timezone(scheduled_change.timezone)
 
-                    # Add execution context
-                    if current_task and hasattr(current_task, "request") and current_task.request:
-                        task_id = getattr(current_task.request, "id", None)
-                        worker_hostname = getattr(current_task.request, "hostname", None)
-                        if task_id is not None:
-                            failure_context["task_id"] = str(task_id)
-                        if worker_hostname is not None:
-                            failure_context["worker_hostname"] = str(worker_hostname)
+                                if cron_expr:
+                                    next_run = compute_next_run_cron(cron_expr, scheduled_change.scheduled_at, tz)
+                                    interval_label = "cron"
+                                else:
+                                    assert interval is not None
+                                    next_run = compute_next_run(scheduled_change.scheduled_at, interval)
+                                    interval_label = interval
 
-                    # Add system context
-                    try:
-                        failure_context["hostname"] = os.getenv("HOSTNAME") or socket.gethostname()
-                    except:
-                        failure_context["hostname"] = "unknown"
+                                # If task execution was delayed and next_run is still in the past, skip ahead
+                                # to avoid immediate re-trigger or missed executions piling up
+                                now = timezone.now()
+                                skipped_count = 0
+                                while next_run <= now and skipped_count < MAX_CATCHUP_ITERATIONS:
+                                    if cron_expr:
+                                        next_run = compute_next_run_cron(cron_expr, next_run, tz)
+                                    else:
+                                        assert interval is not None
+                                        next_run = compute_next_run(next_run, interval)
+                                    skipped_count += 1
 
-                    # A failed approved apply ends only this occurrence of a recurring schedule.
-                    # The retry finds the FAILED change request, skips it, and re-gates the next occurrence.
-                    # It does not count against the retry budget. Otherwise a fifth skipped occurrence would end the schedule.
-                    ends_only_this_occurrence = scheduled_change.is_recurring and isinstance(
-                        e, ApprovedChangeNotApplied
+                                # If we hit the cap and next_run is still in the past, jump directly
+                                # to the first occurrence after now to prevent an infinite re-execution loop.
+                                if next_run <= now:
+                                    logger.error(
+                                        "Recurring schedule hit catch-up cap; jumping to next occurrence after now",
+                                        scheduled_change_id=scheduled_change.id,
+                                        skipped_count=skipped_count,
+                                        interval=interval_label,
+                                    )
+                                    if cron_expr:
+                                        next_run = compute_next_run_cron(cron_expr, now, tz)
+                                    else:
+                                        assert interval is not None
+                                        next_run = compute_next_run(now, interval)
+
+                                # Log and track if we skipped executions due to delayed processing
+                                # (skipped_count > 1 means we skipped more than just advancing to the next run)
+                                if skipped_count > 1:
+                                    missed_count = skipped_count - 1
+                                    logger.warning(
+                                        "Recurring schedule skipped executions due to delayed processing",
+                                        scheduled_change_id=scheduled_change.id,
+                                        missed_count=missed_count,
+                                        interval=interval_label,
+                                        next_run=next_run.isoformat(),
+                                    )
+                                    SCHEDULED_CHANGE_MISSED_EXECUTIONS.labels(interval=interval_label).inc(missed_count)
+
+                                # Check if end_date has passed - if so, mark as completed
+                                if scheduled_change.end_date and next_run > scheduled_change.end_date:
+                                    scheduled_change.executed_at = now
+                                    scheduled_change.last_executed_at = now
+                                    scheduled_change.save()
+                                else:
+                                    # A bound ChangeRequest is single-use; the next occurrence needs its own
+                                    # approval. Always re-gate against the flag's current state and rebind
+                                    # (None when no policy now applies, so the next fire dispatches ungated).
+                                    # Re-gating must run *before* scheduled_at/last_executed_at are written:
+                                    #   1. A row born ungated (change_request_id is None, no policy matched at
+                                    #      creation) must still be re-evaluated — a policy enabled since then
+                                    #      has to gate every future occurrence, so we can't skip re-gating on a
+                                    #      null binding.
+                                    #   2. Re-gating can raise PolicyConflict; running it first lets that
+                                    #      exception propagate before the advanced scheduled_at is persisted, so
+                                    #      the failure handler stops advancing the schedule rather than silently
+                                    #      skipping the conflicting occurrence.
+                                    try:
+                                        new_change_request = regate_recurring_scheduled_change(
+                                            scheduled_change, instance
+                                        )
+                                    except ApprovalRequired:
+                                        # A pending/approved CR for the same flag+action already exists (a
+                                        # second schedule, or an immediate edit awaiting approval), so this
+                                        # occurrence can't be given its own gate yet. Defer instead of
+                                        # advancing: advancing would require either a fresh CR (which the
+                                        # conflict forbids) or a null binding. apply_gated_scheduled_change
+                                        # skips an unbound change that a policy gates, so a null binding
+                                        # would drop the next occurrence without a chance of approval. Leave
+                                        # the row untouched (scheduled_at unchanged) so the next sweep
+                                        # re-gates it, and don't route through the failure handler, so a
+                                        # transient duplicate doesn't retry the schedule to exhaustion and
+                                        # mark it permanently failed. It self-heals once the conflicting CR
+                                        # resolves. PolicyConflict is deliberately not caught — that's a
+                                        # genuine, non-transient conflict the failure handler should record.
+                                        logger.info(
+                                            "Deferring recurring scheduled change; a conflicting change request is awaiting approval",
+                                            scheduled_change_id=scheduled_change.id,
+                                        )
+                                        continue
+                                    scheduled_change.change_request = new_change_request
+                                    scheduled_change.scheduled_at = next_run
+                                    scheduled_change.last_executed_at = now
+                                    # A failure of an earlier occurrence does not describe the next one.
+                                    scheduled_change.failure_reason = None
+                                    scheduled_change.save()
+                            else:
+                                # One-time schedule: mark as completed
+                                # Note: We intentionally don't set last_executed_at for one-time schedules
+                                # because executed_at already serves as the completion timestamp. last_executed_at
+                                # is an audit field for recurring schedules to track "when did the last recurrence run"
+                                # while executed_at=NULL (schedule still active).
+                                scheduled_change.executed_at = timezone.now()
+                                scheduled_change.save()
+                        except Exception as exc:
+                            error = exc
+                            if isinstance(exc, DatabaseError):
+                                raise
+                except DatabaseError as exc:
+                    # When code in the row catches a database error and raises another error, the transaction
+                    # stays aborted. Leaving the savepoint then raises a database error, and the first error
+                    # is the one recorded.
+                    error = error or exc
+                if error is None:
+                    continue
+
+                # The savepoint may have rolled back writes that the in-memory row still holds.
+                scheduled_change.refresh_from_db()
+
+                # Build comprehensive failure context (only info not already in ScheduledChange columns)
+                failure_context: dict[str, str | int | bool] = {
+                    "error": str(error),
+                    "error_type": error.__class__.__name__,
+                }
+
+                # Add execution context
+                if current_task and hasattr(current_task, "request") and current_task.request:
+                    task_id = getattr(current_task.request, "id", None)
+                    worker_hostname = getattr(current_task.request, "hostname", None)
+                    if task_id is not None:
+                        failure_context["task_id"] = str(task_id)
+                    if worker_hostname is not None:
+                        failure_context["worker_hostname"] = str(worker_hostname)
+
+                # Add system context
+                try:
+                    failure_context["hostname"] = os.getenv("HOSTNAME") or socket.gethostname()
+                except:
+                    failure_context["hostname"] = "unknown"
+
+                # A failed approved apply ends only this occurrence of a recurring schedule.
+                # The retry finds the FAILED change request, skips it, and re-gates the next occurrence.
+                # It does not count against the retry budget. Otherwise a fifth skipped occurrence would end the schedule.
+                ends_only_this_occurrence = scheduled_change.is_recurring and isinstance(
+                    error, ApprovedChangeNotApplied
+                )
+                if not ends_only_this_occurrence:
+                    scheduled_change.failure_count += 1
+
+                # Determine if we will retry based on error type and failure count
+                is_unrecoverable = is_unrecoverable_error(error) and not ends_only_this_occurrence
+                has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
+                will_retry = not is_unrecoverable and not has_exceeded_max_retries
+
+                # Add retry status to failure context
+                failure_context["will_retry"] = will_retry
+                failure_context["retry_count"] = scheduled_change.failure_count
+                failure_context["max_retries"] = MAX_RETRY_ATTEMPTS
+
+                if has_exceeded_max_retries:
+                    failure_context["retry_exhausted"] = True
+
+                if is_unrecoverable:
+                    failure_context["error_classification"] = "unrecoverable"
+                else:
+                    failure_context["error_classification"] = "recoverable"
+
+                scheduled_change.failure_reason = json.dumps(failure_context)
+
+                # Only mark as permanently failed if we won't retry
+                if not will_retry:
+                    scheduled_change.executed_at = timezone.now()
+                # For recoverable errors under retry limit, leave executed_at=NULL to allow retries
+
+                scheduled_change.save()
+
+                # orphaned_target covers any target row missing for this record_id/team_id —
+                # most commonly deleted after the change was scheduled, but also a record_id
+                # that never existed for this team. Either way it's expected drift, already
+                # handled via the row's failure_reason above, so reporting it to error tracking
+                # is pure noise. Other unrecoverable errors — invalid payload, unsupported
+                # operation, mismatched variant data, or a missing bound ChangeRequest —
+                # indicate either a broken payload or a data integrity issue, and should stay
+                # visible in error tracking.
+                if orphaned_target:
+                    logger.info(
+                        "Scheduled change skipped: target record not found",
+                        scheduled_change_id=scheduled_change.id,
+                        model_name=scheduled_change.model_name,
+                        record_id=scheduled_change.record_id,
+                        team_id=scheduled_change.team_id,
+                        error=str(error),
+                        error_type=error.__class__.__name__,
                     )
-                    if not ends_only_this_occurrence:
-                        scheduled_change.failure_count += 1
-
-                    # Determine if we will retry based on error type and failure count
-                    is_unrecoverable = is_unrecoverable_error(e) and not ends_only_this_occurrence
-                    has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
-                    will_retry = not is_unrecoverable and not has_exceeded_max_retries
-
-                    # Add retry status to failure context
-                    failure_context["will_retry"] = will_retry
-                    failure_context["retry_count"] = scheduled_change.failure_count
-                    failure_context["max_retries"] = MAX_RETRY_ATTEMPTS
-
-                    if has_exceeded_max_retries:
-                        failure_context["retry_exhausted"] = True
-
-                    if is_unrecoverable:
-                        failure_context["error_classification"] = "unrecoverable"
-                    else:
-                        failure_context["error_classification"] = "recoverable"
-
-                    scheduled_change.failure_reason = json.dumps(failure_context)
-
-                    # Only mark as permanently failed if we won't retry
-                    if not will_retry:
-                        scheduled_change.executed_at = timezone.now()
-                    # For recoverable errors under retry limit, leave executed_at=NULL to allow retries
-
-                    scheduled_change.save()
-
-                    # orphaned_target covers any target row missing for this record_id/team_id —
-                    # most commonly deleted after the change was scheduled, but also a record_id
-                    # that never existed for this team. Either way it's expected drift, already
-                    # handled via the row's failure_reason above, so reporting it to error tracking
-                    # is pure noise. Other unrecoverable errors — invalid payload, unsupported
-                    # operation, mismatched variant data, or a missing bound ChangeRequest —
-                    # indicate either a broken payload or a data integrity issue, and should stay
-                    # visible in error tracking.
-                    if orphaned_target:
-                        logger.info(
-                            "Scheduled change skipped: target record not found",
-                            scheduled_change_id=scheduled_change.id,
-                            model_name=scheduled_change.model_name,
-                            record_id=scheduled_change.record_id,
-                            team_id=scheduled_change.team_id,
-                            error=str(e),
-                            error_type=e.__class__.__name__,
-                        )
-                    else:
-                        capture_exception(e)
+                else:
+                    capture_exception(error)
     except OperationalError:
         # Failed to obtain the lock
         pass
