@@ -283,10 +283,13 @@ def fail_change_request_of_ended_schedule(
     So a request that outlives its schedule would keep the editor from scheduling a replacement.
     The approval votes stay on the request.
     """
-    change_request = ChangeRequest.objects.select_for_update().get(pk=change_request_id, team_id=team_id)
-    if change_request.state not in (ChangeRequestState.PENDING, ChangeRequestState.APPROVED):
+    # A missing row or a request of another team is a broken binding. It must not abort the caller's transaction.
+    change_request = ChangeRequest.objects.select_for_update().filter(pk=change_request_id, team_id=team_id).first()
+    if change_request is None or change_request.state not in (ChangeRequestState.PENDING, ChangeRequestState.APPROVED):
         return
-    if change_request.scheduled_changes.filter(executed_at__isnull=True).exclude(pk=scheduled_change_id).exists():
+    # The read uses the connection that locked the request, because a replica does not see the caller's open transaction.
+    live_schedules = change_request.scheduled_changes.using(change_request._state.db).filter(executed_at__isnull=True)
+    if live_schedules.exclude(pk=scheduled_change_id).exists():
         return
     change_request.state = ChangeRequestState.FAILED
     change_request.apply_error = reason

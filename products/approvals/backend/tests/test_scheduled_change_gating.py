@@ -999,6 +999,38 @@ class TestScheduledChangeGating(APIBaseTest):
         assert replacement is not None
         assert replacement.id != approved_cr.id
 
+    def test_a_schedule_bound_to_another_teams_change_request_ends_without_blocking_the_sweep(self, _mock_enabled):
+        self._enable_policy()
+        flag = self._disabled_flag()
+        enable = {"operation": "update_status", "value": True}
+        misbound = self._schedule(flag, enable, timezone.now() - timedelta(seconds=60))
+        foreign_cr = misbound.change_request
+        assert foreign_cr is not None
+        ChangeRequestService(foreign_cr, self.user).approve()
+        other_team = Team.objects.create(organization=self.organization, name="Other Team")
+        ChangeRequest.objects.filter(pk=foreign_cr.pk).update(team=other_team)
+        ungated_flag = FeatureFlag.objects.create(
+            team=self.team, key="ungated-flag", filters={"groups": []}, active=True, created_by=self.user
+        )
+        applying = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=str(ungated_flag.id),
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": False},
+            scheduled_at=timezone.now() - timedelta(seconds=30),
+            created_by=self.user,
+        )
+
+        process_scheduled_changes()
+
+        misbound.refresh_from_db()
+        applying.refresh_from_db()
+        foreign_cr.refresh_from_db()
+        assert misbound.executed_at is not None
+        assert applying.executed_at is not None
+        assert FeatureFlag.objects.get(pk=ungated_flag.pk).active is False
+        assert foreign_cr.state == ChangeRequestState.APPROVED
+
     @parameterized.expand([("one_time", False), ("recurring", True)])
     def test_failed_approved_apply_ends_only_a_one_time_schedule(self, _mock_enabled, _name: str, recurring: bool):
         self._enable_policy()

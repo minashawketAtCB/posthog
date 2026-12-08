@@ -408,19 +408,20 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert failing.failure_reason is not None
         assert json.loads(failing.failure_reason)["error_type"] == "ValueError"
 
-    def test_a_retrying_change_holds_back_later_changes_to_the_same_record(self) -> None:
+    @parameterized.expand([("same_spelling", "{}"), ("padded_record_id", "000{}")])
+    def test_a_retrying_change_holds_back_later_changes_to_the_same_record(self, _name: str, spelling: str) -> None:
         flag = FeatureFlag.objects.create(
             name="held", key="held-flag", active=False, filters={"groups": []}, team=self.team
         )
         enable, disable = (
             ScheduledChange.objects.create(
                 team=self.team,
-                record_id=flag.id,
+                record_id=record_id,
                 model_name="FeatureFlag",
                 payload={"operation": "update_status", "value": value},
                 scheduled_at=datetime.now(UTC) - timedelta(seconds=seconds_ago),
             )
-            for value, seconds_ago in ((True, 60), (False, 30))
+            for value, seconds_ago, record_id in ((True, 60, str(flag.id)), (False, 30, spelling.format(flag.id)))
         )
         dispatch = FeatureFlag.scheduled_changes_dispatcher
 

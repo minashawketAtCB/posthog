@@ -259,6 +259,14 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception, rolled_
     scheduled_change.save()
 
 
+def _target(team_id: int, model_name: str, record_id: str) -> tuple[int, str, str]:
+    """Older rows can store a flag id with padding, such as "000123", which the lookup resolves to flag 123."""
+    canonical = record_id.strip()
+    if canonical.isdigit():
+        canonical = str(int(canonical))
+    return team_id, model_name, canonical
+
+
 def process_scheduled_changes() -> None:
     try:
         with transaction.atomic():
@@ -267,7 +275,7 @@ def process_scheduled_changes() -> None:
             # project's second row. So one project's rows that stay due cannot hold back another
             # project's oldest due row unless BATCH_SIZE other projects also have due rows.
             due = Q(executed_at__isnull=True, scheduled_at__lte=timezone.now()) & ~_PAUSED
-            batch_ids = (
+            batch = list(
                 ScheduledChange.objects.filter(due)
                 # Skipped rather than marked executed, so a reactivated organization's schedules resume.
                 .exclude(team__organization__is_active=False)
@@ -277,14 +285,14 @@ def process_scheduled_changes() -> None:
                     )
                 )
                 .order_by("team_position", "scheduled_at", "id")
-                .values("id")[:BATCH_SIZE]
+                .values("id", "team_id", "model_name", "record_id")[:BATCH_SIZE]
             )
             scheduled_changes = (
                 # Scope the row lock to the ScheduledChange rows only (of=("self",)) — a bare
                 # select_related would widen select_for_update's lock to the joined change_request /
                 # created_by rows, adding contention with the approve flow that mutates ChangeRequest.
-                # Postgres refuses FOR UPDATE in a query that has a window function. This query takes the
-                # lock, and the batch_ids subquery holds the window function.
+                # Postgres refuses FOR UPDATE in a query that has a window function, so the batch query
+                # ranks the rows and this query locks them.
                 # A row that another transaction has locked is skipped, so one contended row does not stop
                 # the sweep for other projects. The next sweep selects the skipped row again.
                 ScheduledChange.objects.select_for_update(skip_locked=True, of=("self",))
@@ -292,19 +300,23 @@ def process_scheduled_changes() -> None:
                 # the bound CR under select_for_update (the prefetched copy can be stale), and the
                 # rest of the loop only reads change_request_id — a local column needing no join.
                 .select_related("created_by")
-                # When another transaction commits a change to a selected row after this statement starts,
-                # Postgres re-checks the new row version against this WHERE clause but not against the
-                # subquery. The due condition repeats here so that this query drops such a row.
-                .filter(due, id__in=batch_ids)
+                # When another transaction commits a change to a selected row after the batch query ran,
+                # the due condition here drops that row.
+                .filter(due, id__in=[row["id"] for row in batch])
                 .order_by("scheduled_at", "id")
             )
 
-            # A row that stays due after a failure keeps its target out of this sweep, so a later change
-            # to the same record cannot run before the earlier one retries.
-            blocked_targets: set[tuple[int, str, str]] = set()
+            # A row that stays due keeps its target out of this sweep, so a later change to the same record
+            # cannot run before the earlier one. A batch row that the lock query skipped can still be due.
+            locked_ids = {scheduled_change.id for scheduled_change in scheduled_changes}
+            blocked_targets = {
+                _target(row["team_id"], row["model_name"], row["record_id"])
+                for row in batch
+                if row["id"] not in locked_ids
+            }
 
             for scheduled_change in scheduled_changes:
-                target = (scheduled_change.team_id, scheduled_change.model_name, str(scheduled_change.record_id))
+                target = _target(scheduled_change.team_id, scheduled_change.model_name, scheduled_change.record_id)
                 if target in blocked_targets:
                     continue
                 has_recurrence_config = scheduled_change.recurrence_interval or scheduled_change.cron_expression
