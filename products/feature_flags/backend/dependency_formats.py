@@ -59,6 +59,30 @@ def dependency_ids(filters: Mapping[str, JsonValue]) -> Iterator[int]:
             yield flag_id
 
 
+def reaches_more_flags_than(
+    filters: Mapping[str, JsonValue], limit: int, *, project_id: int, exclude_id: int | None = None
+) -> bool:
+    """Whether the dependencies of `filters` reach more than `limit` flags in the project.
+
+    The count includes flags the caller cannot read and the flags behind them. It also includes references that match
+    no flag. Each lookup therefore adds at least one ID to the count. The count runs at most `limit` lookups.
+    `exclude_id` is the flag that holds `filters`, which a cycle can reach again.
+    """
+    pending = set(dependency_ids(filters)) - {exclude_id}
+    visited: set[int] = set()
+    while pending:
+        batch = set(islice(pending, DEPENDENCY_BATCH_SIZE))
+        pending.difference_update(batch)
+        visited.update(batch)
+        if len(visited) > limit:
+            return True
+        targets = FeatureFlag.objects.filter(id__in=batch, team__project_id=project_id)
+        for target_filters in targets.values_list("filters", flat=True):
+            pending.update(dependency_ids(target_filters or {}))
+        pending.difference_update(visited | {exclude_id})
+    return False
+
+
 def validate_dependency_formats(
     filters: Mapping[str, JsonValue],
     *,
