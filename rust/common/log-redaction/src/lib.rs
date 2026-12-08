@@ -68,8 +68,7 @@ const CREDENTIAL_SUFFIXES: &[&str] = &[
     "apikey",
 ];
 
-// Each key prefix has the shortest key that counts as a credential after it. A short `sk-` or
-// `AKIA` word is common in log text, so it stays.
+// A short `sk-` or `AKIA` word is common in log text, so each prefix has a minimum key length.
 const KEY_PREFIXES: &[(&str, usize)] = &[
     ("phs_", 1),
     ("phx_", 1),
@@ -121,14 +120,12 @@ static CREDENTIAL_NAME_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the credential name suffix pattern is valid")
 });
 
-// A session replay id is a UUID, which on-call needs to find the recording. A Django session key
-// is never a UUID.
+// On-call needs the replay UUID to find a recording. A Django session key is never a UUID.
 static REPLAY_SESSION_ID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
         .expect("the replay session id pattern is valid")
 });
 
-// A public project token, or a masked hint of a key, tells on-call which team wrote a log line.
 static PUBLIC_TOKEN_FORMS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:phc_[A-Za-z0-9]+|[A-Za-z0-9_-]{4}\.\.\.[A-Za-z0-9_-]{4}|\*{8})$")
         .expect("the public token pattern is valid")
@@ -166,7 +163,6 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Za-z0-9._~+/=-]|%[0-9A-Fa-f]{2})*").expect("the token pattern is valid")
 });
 
-// The longest prefix comes first, so `sk-ant-` is tried before `sk-`.
 static KEY_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     let mut prefixes: Vec<&str> = KEY_PREFIXES.iter().map(|&(prefix, _)| prefix).collect();
     prefixes.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
@@ -315,14 +311,16 @@ fn assignment(text: &str, found: &Captures) -> Result<(usize, String), usize> {
     } else if matches!(decoded.as_str(), "cookie" | "set-cookie")
         && !is_url_parameter(lead, separator.as_str(), decoded.len() < full_len)
     {
-        end = cookie_end(text, end);
+        end = cookie_end(text, value_start, end);
+        if end == value_start {
+            return Err(name.end());
+        }
     }
     let kept = &text[name.start()..kept_end];
     Ok((end, format!("{lead}{kept}{REDACTED}")))
 }
 
-// In a URL, a `;` after a cookie value starts the next parameter, not another cookie. A header
-// name takes `:`, not `=`. A suffix name starts after `-` or `.`, so it is never a parameter.
+// In a URL, a `;` after a cookie value starts the next parameter, not another cookie.
 fn is_url_parameter(lead: &str, separator: &str, is_suffix: bool) -> bool {
     let starts_parameter = matches!(lead, "?" | "&" | "#" | ";")
         || ["%3f", "%26", "%23"]
@@ -333,40 +331,45 @@ fn is_url_parameter(lead: &str, separator: &str, is_suffix: bool) -> bool {
         && (separator.contains('=') || separator.to_ascii_lowercase().contains("%3d"))
 }
 
-// A cookie header holds several cookies, so the rest of the first value and the pairs after it
-// go too. A cookie value takes each character that RFC 6265 allows. A `'` before a space,
-// punctuation or the end closes a quoted log string, so it ends the value. A value can be
-// quoted, or quoted with JSON escapes.
-fn cookie_end(text: &str, from: usize) -> usize {
+// A cookie header holds several cookies, so the pairs after the first value go too. A `'` before
+// a space, punctuation or the end closes a quoted log string.
+fn cookie_end(text: &str, value_start: usize, from: usize) -> usize {
     let end = cookie_pairs_end(text, from);
-    open_pair_start(text, from, end).unwrap_or(end)
+    open_pair_start(text, value_start, end).unwrap_or(end)
 }
 
-// A space can stop the last pair before its value ends, as in `authorization=Basic <credential>`.
-// When that pair has an empty value or a credential name, the assignment scan reads it again.
-fn open_pair_start(text: &str, from: usize, end: usize) -> Option<usize> {
+// A space cuts `authorization=Basic <credential>` or a quoted value short, so the assignment scan
+// reads that pair again.
+fn open_pair_start(text: &str, value_start: usize, end: usize) -> Option<usize> {
     if !text[end..].starts_with(char::is_whitespace) {
         return None;
     }
-    let separator = from + text[from..end].rfind(';')?;
-    let (name, value) = text[separator + 1..end]
+    let separator = text[value_start..end].rfind(';').map(|at| value_start + at);
+    let pair_start = separator.map_or(value_start, |at| at + 1);
+    let (name, value) = text[pair_start..end]
         .trim_start_matches([' ', '\t'])
         .split_once('=')?;
-    if !value.is_empty() && !is_credential_name(name) {
+    let name = percent_decode(name).to_ascii_lowercase();
+    let cut_short = value.is_empty()
+        || (value.starts_with(['"', '\'', '\\']) && !value.ends_with('"'))
+        || AUTH_SCHEMES.contains(&value.to_ascii_lowercase().as_str())
+        || matches!(name.as_str(), "authorization" | "proxy-authorization");
+    if !cut_short {
         return None;
     }
-    Some(
-        from + text[from..separator]
-            .trim_end_matches([';', ' ', '\t'])
-            .len(),
-    )
+    Some(separator.map_or(value_start, |at| {
+        value_start
+            + text[value_start..at]
+                .trim_end_matches([';', ' ', '\t'])
+                .len()
+    }))
 }
 
 fn cookie_pairs_end(text: &str, from: usize) -> usize {
     let bytes = text.as_bytes();
     let mut at = from;
     if at > 0 && bytes[at - 1] == b'=' {
-        at = quoted_cookie_end(bytes, at).unwrap_or_else(|| open_quote_end(bytes, at));
+        at = quoted_cookie_end(bytes, at).unwrap_or_else(|| open_quote_end(text, at));
     }
     at = cookie_value_end(text, at);
     loop {
@@ -385,7 +388,7 @@ fn cookie_pairs_end(text: &str, from: usize) -> usize {
             return at;
         }
         next += 1;
-        next = quoted_cookie_end(bytes, next).unwrap_or_else(|| open_quote_end(bytes, next));
+        next = quoted_cookie_end(bytes, next).unwrap_or_else(|| open_quote_end(text, next));
         at = cookie_value_end(text, next);
     }
 }
@@ -404,12 +407,18 @@ fn cookie_value_end(text: &str, from: usize) -> usize {
     text.len()
 }
 
-// A quote that does not close, as in a cut header, counts as part of the value.
-fn open_quote_end(bytes: &[u8], from: usize) -> usize {
-    match bytes.get(from..from + 2) {
+// A quote that never closes, as in a cut header, counts as part of the value.
+fn open_quote_end(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let after = match bytes.get(from..from + 2) {
         Some(b"\\\"") => from + 2,
         _ if bytes.get(from) == Some(&b'"') => from + 1,
-        _ => from,
+        _ => return from,
+    };
+    if cookie_value_end(text, after) > after {
+        after
+    } else {
+        from
     }
 }
 
@@ -422,15 +431,20 @@ fn quoted_cookie_end(bytes: &[u8], from: usize) -> Option<usize> {
     if !bytes[from..].starts_with(open) {
         return None;
     }
-    let inner = from + open.len();
-    let inner_end = inner
-        + bytes[inner..]
-            .iter()
-            .position(|&byte| matches!(byte, b'"' | b';' | b'\\') || byte.is_ascii_whitespace())
-            .unwrap_or(bytes.len() - inner);
-    bytes[inner_end..]
-        .starts_with(close)
-        .then_some(inner_end + close.len())
+    // A quoted value can hold spaces and Django's octal escapes, as in `"Acme\054 Inc."`.
+    let mut at = from + open.len();
+    loop {
+        match bytes.get(at)? {
+            b'\\'
+                if open.len() == 1 && bytes.get(at + 1..at + 4)?.iter().all(u8::is_ascii_digit) =>
+            {
+                at += 4
+            }
+            b'"' | b'\\' | b';' | b',' | b'\r' | b'\n' => break,
+            _ => at += 1,
+        }
+    }
+    bytes[at..].starts_with(close).then_some(at + close.len())
 }
 
 fn skip_while(text: &str, from: usize, keep: impl Fn(char) -> bool) -> usize {

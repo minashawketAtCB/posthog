@@ -73,12 +73,13 @@ const BEARER = /\b(bearer(?:\s+|%20|\+))([A-Za-z0-9._~+/=%-]{16,})/gi
 const SCHEMED_NAME = /^(?:proxy-)?authorization$/
 const COOKIE_NAME = /^(?:set-)?cookie$/
 // A header holds several cookies, so the rest of the first value and the pairs after it go too. A cookie value takes
-// any character RFC 6265 allows. A `'` before a space, punctuation or the end closes a quoted log string, so it ends
-// the value. It may be quoted, or JSON-escaped quoted. A quote that does not close counts as part of the value.
+// any character RFC 6265 allows. A `'` before a space, punctuation or the end closes a quoted log string.
 const COOKIE_UNQUOTED = String.raw`(?:[^\s;,"'\\]|'(?![\s,;:)\]}]|$))*`
-const COOKIE_VALUE = String.raw`(?:"[^"\s;\\]*"|\\"[^"\s;\\]*\\"|\\?")?${COOKIE_UNQUOTED}`
+// A quoted value can hold spaces and Django's octal escapes, as in `"Acme\054 Inc."`.
+const COOKIE_QUOTED = String.raw`(?:"[^"\\;,\r\n]*(?:\\[0-7]{3}[^"\\;,\r\n]*)*"|\\"[^"\\;,\r\n]*\\"|\\?"(?=[^\s;,"'\\]))`
+const COOKIE_VALUE = String.raw`${COOKIE_QUOTED}?${COOKIE_UNQUOTED}`
 const COOKIE_REST = new RegExp(
-    String.raw`(?:(?<==)(?:"[^"\s;\\]*"|\\"[^"\s;\\]*\\"|\\?"))?${COOKIE_UNQUOTED}(?:(?:;[ \t]*)+[^\s;=,"'<>\\]+=${COOKIE_VALUE})*`,
+    String.raw`(?:(?<==)${COOKIE_QUOTED})?${COOKIE_UNQUOTED}(?:(?:;[ \t]*)+[^\s;=,"'<>\\]+=${COOKIE_VALUE})*`,
     'y'
 )
 const URL_PARAMETER_START = /(?:[?&#;]|%3F|%26|%23)$/i
@@ -165,26 +166,44 @@ const secondWordEnd = (text: string, valueStart: number, from: number): number =
     return assignment && isCredentialName(assignment[1]) ? from : SECOND_WORD.lastIndex
 }
 
-const cookieEnd = (text: string, from: number): number => {
+const cookieEnd = (text: string, valueStart: number, from: number): number => {
     COOKIE_REST.lastIndex = from
     COOKIE_REST.test(text)
     const end = COOKIE_REST.lastIndex
-    return openPairStart(text, from, end) ?? end
+    return openPairStart(text, valueStart, end) ?? end
 }
 
-// A space can stop the last pair before its value ends, as in `authorization=Basic <credential>`. When that pair has
-// an empty value or a credential name, the assignment scan reads it again.
-const openPairStart = (text: string, from: number, end: number): number | null => {
-    const separator = text.lastIndexOf(';', end - 1)
-    if (separator < from || !/\s/.test(text[end] ?? '')) {
+// A space cuts `authorization=Basic <credential>` or a quoted value short, so the assignment scan reads that pair again.
+const openPairStart = (text: string, valueStart: number, end: number): number | null => {
+    if (!/\s/.test(text[end] ?? '')) {
         return null
     }
-    const pair = text.slice(separator + 1, end).replace(/^[ \t]+/, '')
-    const equals = pair.indexOf('=')
-    if (equals < 0 || (equals < pair.length - 1 && !isCredentialName(pair.slice(0, equals)))) {
+    let separator = end - 1
+    while (separator >= valueStart && text[separator] !== ';') {
+        separator--
+    }
+    let nameStart = separator < valueStart ? valueStart : separator + 1
+    while (text[nameStart] === ' ' || text[nameStart] === '\t') {
+        nameStart++
+    }
+    const equals = text.indexOf('=', nameStart)
+    if (equals < 0 || equals >= end) {
         return null
     }
-    return from + text.slice(from, separator).replace(/[; \t]+$/, '').length
+    const value = text.slice(equals + 1, end)
+    const name = decodeOnce(text.slice(nameStart, equals)).toLowerCase()
+    const openQuote = /^["'\\]/.test(value) && !value.endsWith('"')
+    if (value && !openQuote && !SCHEME_WORD.test(value) && !SCHEMED_NAME.test(name)) {
+        return null
+    }
+    if (separator < valueStart) {
+        return valueStart
+    }
+    let start = separator
+    while (start > valueStart && '; \t'.includes(text[start - 1])) {
+        start--
+    }
+    return start
 }
 
 // In a URL, a `;` after the value starts the next parameter, not another cookie. A header name takes `:` instead.
@@ -222,8 +241,11 @@ const redactAssignments = (text: string): string => {
             isAuthorization && !scheme
                 ? secondWordEnd(text, end, VALUE.lastIndex)
                 : COOKIE_NAME.test(name) && !isUrlParameter(text, start, runEnd, end)
-                  ? cookieEnd(text, VALUE.lastIndex)
+                  ? cookieEnd(text, end, VALUE.lastIndex)
                   : VALUE.lastIndex
+        if (valueEnd === end) {
+            continue
+        }
         output += text.slice(last, keepsScheme ? end : end - scheme.length) + REDACTED
         last = NAME_RUN.lastIndex = valueEnd
     }
