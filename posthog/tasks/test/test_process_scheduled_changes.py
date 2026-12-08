@@ -351,9 +351,11 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
             process_scheduled_changes()
 
         other_flag.refresh_from_db()
+        broken_flag.refresh_from_db()
         failing.refresh_from_db()
         applying.refresh_from_db()
         assert other_flag.active is True
+        assert broken_flag.active is False
         assert applying.executed_at is not None
         assert failing.failure_reason is not None
         assert json.loads(failing.failure_reason)["error_type"] == error_type
