@@ -2290,6 +2290,7 @@ class ProjectViewSet(
 
             for team in teams:
                 team.organization_id = target_organization.id
+                session_recording_settings.lower_retention_to_entitlement(team, target_organization)
                 team.save()
 
                 log_activity(
