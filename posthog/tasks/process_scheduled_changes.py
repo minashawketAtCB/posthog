@@ -199,13 +199,11 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None
     # The row's savepoint may have rolled back writes that this in-memory row still holds.
     scheduled_change.refresh_from_db()
 
-    # Build comprehensive failure context (only info not already in ScheduledChange columns)
     failure_context: dict[str, str | int | bool] = {
         "error": str(error),
         "error_type": error.__class__.__name__,
     }
 
-    # Add execution context
     if current_task and hasattr(current_task, "request") and current_task.request:
         task_id = getattr(current_task.request, "id", None)
         worker_hostname = getattr(current_task.request, "hostname", None)
@@ -214,7 +212,6 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None
         if worker_hostname is not None:
             failure_context["worker_hostname"] = str(worker_hostname)
 
-    # Add system context
     try:
         failure_context["hostname"] = os.getenv("HOSTNAME") or socket.gethostname()
     except:
@@ -227,12 +224,10 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None
     if not ends_only_this_occurrence:
         scheduled_change.failure_count += 1
 
-    # Determine if we will retry based on error type and failure count
     is_unrecoverable = is_unrecoverable_error(error) and not ends_only_this_occurrence
     has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
     will_retry = not is_unrecoverable and not has_exceeded_max_retries
 
-    # Add retry status to failure context
     failure_context["will_retry"] = will_retry
     failure_context["retry_count"] = scheduled_change.failure_count
     failure_context["max_retries"] = MAX_RETRY_ATTEMPTS
@@ -240,14 +235,10 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None
     if has_exceeded_max_retries:
         failure_context["retry_exhausted"] = True
 
-    if is_unrecoverable:
-        failure_context["error_classification"] = "unrecoverable"
-    else:
-        failure_context["error_classification"] = "recoverable"
+    failure_context["error_classification"] = "unrecoverable" if is_unrecoverable else "recoverable"
 
     scheduled_change.failure_reason = json.dumps(failure_context)
 
-    # Only mark as permanently failed if we won't retry
     if not will_retry:
         scheduled_change.executed_at = timezone.now()
     # For recoverable errors under retry limit, leave executed_at=NULL to allow retries
@@ -296,14 +287,6 @@ def process_scheduled_changes() -> None:
             for scheduled_change in scheduled_changes:
                 has_recurrence_config = scheduled_change.recurrence_interval or scheduled_change.cron_expression
 
-                # Skip recurring schedules that have passed their end_date without executing.
-                # This prevents a stale schedule from firing one last time after the window has closed.
-                now = timezone.now()
-                if scheduled_change.end_date and scheduled_change.end_date <= now and has_recurrence_config:
-                    scheduled_change.executed_at = now
-                    scheduled_change.save()
-                    continue
-
                 orphaned_target = False
                 error: Exception | None = None
                 try:
@@ -313,6 +296,14 @@ def process_scheduled_changes() -> None:
                     # apply_change_request marks a change request FAILED before it raises.
                     with transaction.atomic():
                         try:
+                            # Skip recurring schedules that have passed their end_date without executing.
+                            # This prevents a stale schedule from firing one last time after the window has closed.
+                            now = timezone.now()
+                            if scheduled_change.end_date and scheduled_change.end_date <= now and has_recurrence_config:
+                                scheduled_change.executed_at = now
+                                scheduled_change.save()
+                                continue
+
                             # Execute the change on the model instance
                             model = models[scheduled_change.model_name]
                             try:
@@ -463,6 +454,7 @@ def process_scheduled_changes() -> None:
                         _record_failure(scheduled_change, error)
                 except DatabaseError as exc:
                     # The row stays due, so the next sweep selects it again.
+                    capture_exception(error)
                     capture_exception(exc)
                     continue
 

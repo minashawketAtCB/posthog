@@ -288,36 +288,42 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert applying.failure_reason is None
         assert applying.executed_at is not None
 
-    @parameterized.expand(
-        [
-            ("dispatch_raises", "dispatch", "raised", "DataError", False),
-            ("dispatch_replaces_the_error", "dispatch", "replaced_by_another_error", "ValueError", True),
-            ("completing_save_raises", "completing_save", "raised", "DataError", False),
-        ]
-    )
-    def test_a_database_error_fails_its_row_without_blocking_the_batch(
-        self, _name: str, where: str, how: str, error_type: str, permanent: bool
-    ) -> None:
+    def _failing_and_applying_changes(self) -> tuple[FeatureFlag, FeatureFlag, ScheduledChange, ScheduledChange]:
         broken_flag = FeatureFlag.objects.create(
             name="broken", key="broken-flag", active=False, filters={"groups": []}, team=self.team
         )
         other_flag = FeatureFlag.objects.create(
             name="other", key="other-flag", active=False, filters={"groups": []}, team=self.team
         )
-        failing = ScheduledChange.objects.create(
-            team=self.team,
-            record_id=broken_flag.id,
-            model_name="FeatureFlag",
-            payload={"operation": "update_status", "value": True},
-            scheduled_at=(datetime.now(UTC) - timedelta(seconds=60)),
+        failing, applying = (
+            ScheduledChange.objects.create(
+                team=self.team,
+                record_id=flag.id,
+                model_name="FeatureFlag",
+                payload={"operation": "update_status", "value": True},
+                scheduled_at=(datetime.now(UTC) - timedelta(seconds=seconds_ago)),
+            )
+            for flag, seconds_ago in ((broken_flag, 60), (other_flag, 30))
         )
-        applying = ScheduledChange.objects.create(
-            team=self.team,
-            record_id=other_flag.id,
-            model_name="FeatureFlag",
-            payload={"operation": "update_status", "value": True},
-            scheduled_at=(datetime.now(UTC) - timedelta(seconds=30)),
-        )
+        return broken_flag, other_flag, failing, applying
+
+    @parameterized.expand(
+        [
+            ("dispatch_raises", "dispatch", "raised", "DataError", False),
+            ("dispatch_replaces_the_error", "dispatch", "replaced_by_another_error", "ValueError", True),
+            ("completing_save_raises", "completing_save", "raised", "DataError", False),
+            ("expired_schedule_save_raises", "expired_schedule_save", "raised", "DataError", False),
+        ]
+    )
+    def test_a_database_error_fails_its_row_without_blocking_the_batch(
+        self, _name: str, where: str, how: str, error_type: str, permanent: bool
+    ) -> None:
+        broken_flag, other_flag, failing, applying = self._failing_and_applying_changes()
+        if where == "expired_schedule_save":
+            failing.is_recurring = True
+            failing.recurrence_interval = "daily"
+            failing.end_date = datetime.now(UTC) - timedelta(seconds=1)
+            failing.save()
         dispatch = FeatureFlag.scheduled_changes_dispatcher
         save = ScheduledChange.save
 
@@ -363,26 +369,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert (failing.executed_at is not None) is permanent
 
     def test_a_database_error_recording_a_failure_does_not_block_the_batch(self) -> None:
-        broken_flag = FeatureFlag.objects.create(
-            name="broken", key="broken-flag", active=False, filters={"groups": []}, team=self.team
-        )
-        other_flag = FeatureFlag.objects.create(
-            name="other", key="other-flag", active=False, filters={"groups": []}, team=self.team
-        )
-        failing = ScheduledChange.objects.create(
-            team=self.team,
-            record_id=broken_flag.id,
-            model_name="FeatureFlag",
-            payload={"operation": "update_status", "value": True},
-            scheduled_at=(datetime.now(UTC) - timedelta(seconds=60)),
-        )
-        applying = ScheduledChange.objects.create(
-            team=self.team,
-            record_id=other_flag.id,
-            model_name="FeatureFlag",
-            payload={"operation": "update_status", "value": True},
-            scheduled_at=(datetime.now(UTC) - timedelta(seconds=30)),
-        )
+        broken_flag, other_flag, failing, applying = self._failing_and_applying_changes()
         dispatch = FeatureFlag.scheduled_changes_dispatcher
         save = ScheduledChange.save
 
@@ -391,7 +378,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
                 raise ValueError("Invalid payload")
             return dispatch(flag, *args, **kwargs)
 
-        def save_or_abort(row: ScheduledChange, *args: Any, **kwargs: Any) -> None:
+        def abort_recording_save(row: ScheduledChange, *args: Any, **kwargs: Any) -> None:
             if row.id == failing.id and row.failure_reason is not None:
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT 1 / 0")
@@ -399,7 +386,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
 
         with (
             patch.object(FeatureFlag, "scheduled_changes_dispatcher", autospec=True, side_effect=dispatch_or_fail),
-            patch.object(ScheduledChange, "save", autospec=True, side_effect=save_or_abort),
+            patch.object(ScheduledChange, "save", autospec=True, side_effect=abort_recording_save),
         ):
             process_scheduled_changes()
 
