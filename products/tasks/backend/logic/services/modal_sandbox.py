@@ -2134,20 +2134,18 @@ class ModalSandbox(AgentServerLaunchMixin):
         return self.get_status() == SandboxStatus.RUNNING
 
     def exit_reason(self) -> str | None:
-        returncode = self._sandbox.returncode
-        if returncode is None:
-            try:
-                returncode = self._sandbox.poll()
-            except Exception as e:
-                logger.warning(f"Failed to poll sandbox {self.id} for its exit code: {e}")
-                return None
-        if returncode is None:
+        status = self.exit_status()
+        if status in ("running", "unknown"):
             return None
-        if returncode == 137:
-            return "killed with exit code 137, usually because it ran out of memory"
-        if returncode == 124:
+        if status in ("kernel_oom_kill", "memory_thrashing_eviction"):
+            return "ran out of memory"
+        if status == "memory_manager_eviction":
+            return "its host ran low on memory"
+        if status == "terminated":
+            return "terminated unexpectedly"
+        if status in ("timeout", "idle_timeout"):
             return "timed out"
-        return f"exited with code {returncode}"
+        return f"exited with code {self._sandbox.returncode}"
 
     def exit_status(self) -> str | None:
         try:
