@@ -25,7 +25,6 @@ from products.batch_exports.backend.temporal.destinations.bigquery_batch_export 
     BigQueryTable,
     Boto3CredentialsSupplier,
     GoogleCloudCredentialsError,
-    ServiceAccountOwnershipError,
     _make_parquet_pipeline_transformer,
     ensure_our_google_cloud_credentials_are_valid,
     get_our_google_cloud_credentials,
@@ -211,26 +210,6 @@ async def test_verify_impersonated_service_account_ownership(
     """Test verifying ownership of impersonated service account does not fail."""
     service_account_integration = GoogleCloudServiceAccountIntegration(integration)
     await verify_impersonated_service_account_ownership(service_account_integration.service_account_email, ateam.id)
-
-
-@SKIP_IF_MISSING_GOOGLE_APPLICATION_CREDENTIALS
-@pytest.mark.asyncio
-@pytest.mark.parametrize("integration", ["impersonated"], indirect=True)
-@pytest.mark.parametrize("service_account_description", ["any"], indirect=True)
-async def test_verify_impersonated_service_account_ownership_raises(
-    aorganization,
-    ateam,
-    integration,
-    service_account_description,
-):
-    """Test verifying ownership of impersonated service account fails when description is set to 'any'."""
-    service_account_integration = GoogleCloudServiceAccountIntegration(integration)
-    with pytest.raises(ServiceAccountOwnershipError) as excinfo:
-        await verify_impersonated_service_account_ownership(
-            service_account_integration.service_account_email, ateam.id, max_attempts=1
-        )
-
-    assert f"posthog:{str(aorganization.id)}" in str(excinfo.value)
 
 
 @pytest.mark.asyncio

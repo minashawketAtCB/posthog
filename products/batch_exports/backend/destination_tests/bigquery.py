@@ -27,7 +27,7 @@ class ServiceAccountInfo(typing.TypedDict):
     client_email: str
 
 
-def get_client(
+async def get_client(
     project_id: str | None,
     integration: GoogleCloudServiceAccountIntegration | None,
     service_account_info: ServiceAccountInfo | None,
@@ -37,7 +37,7 @@ def get_client(
         raise ValueError("Project ID not set")
 
     if integration is not None:
-        client = BigQueryClient.from_service_account_integration(integration=integration)
+        client = await BigQueryClient.from_service_account_integration(integration=integration)
     elif service_account_info is not None:
         client = BigQueryClient.from_service_account_inputs(project_id=project_id, **service_account_info)
     else:
@@ -222,7 +222,7 @@ class BigQueryProjectTestStep(DestinationTestStep):
 
     async def _run_step(self) -> DestinationTestStepResult:
         """Run this test step."""
-        client = get_client(self.project_id, self.integration, self.service_account_info)
+        client = await get_client(self.project_id, self.integration, self.service_account_info)
         projects = {p.project_id for p in client.sync_client.list_projects()}
 
         if self.project_id in projects:
@@ -285,7 +285,7 @@ class BigQueryDatasetTestStep(DestinationTestStep):
         """Run this test step."""
         from google.cloud.exceptions import NotFound
 
-        client = get_client(self.project_id, self.integration, self.service_account_info)
+        client = await get_client(self.project_id, self.integration, self.service_account_info)
 
         # This method should be called by `run()` which ensures this test step is configured
         # with non-`None` values.
@@ -357,7 +357,7 @@ class BigQueryTableTestStep(DestinationTestStep):
         from google.api_core.exceptions import BadRequest
         from google.cloud.exceptions import NotFound
 
-        client = get_client(self.project_id, self.integration, self.service_account_info)
+        client = await get_client(self.project_id, self.integration, self.service_account_info)
 
         # This method should be called by `run()` which ensures this test step is configured
         # with non-`None` values.

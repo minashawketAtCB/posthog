@@ -660,7 +660,7 @@ class BigQueryClient:
         return None
 
     @classmethod
-    def from_service_account_integration(
+    async def from_service_account_integration(
         cls,
         integration: GoogleCloudServiceAccountIntegration,
     ) -> typing.Self:
@@ -671,6 +671,10 @@ class BigQueryClient:
         impersonate the service account using our own.
         """
         if not integration.has_key():
+            await verify_impersonated_service_account_ownership(
+                integration.service_account_email, integration.integration.team_id
+            )
+            await ensure_our_google_cloud_credentials_are_valid()
             their_credentials = impersonate_service_account(integration)
         else:
             their_credentials = service_account.Credentials.from_service_account_info(
@@ -1611,12 +1615,7 @@ async def insert_into_bigquery_activity_from_stage(inputs: BigQueryInsertInputs)
         attempt = activity.info().attempt
         stage_table_id = f"stage_{inputs.table_id}_{data_interval_end_str}_{inputs.team_id}_{attempt}"
 
-        if not google_cloud_integration.has_key():
-            await verify_impersonated_service_account_ownership(
-                google_cloud_integration.service_account_email, inputs.team_id
-            )
-            await ensure_our_google_cloud_credentials_are_valid()
-        bq_client = BigQueryClient.from_service_account_integration(google_cloud_integration)
+        bq_client = await BigQueryClient.from_service_account_integration(google_cloud_integration)
 
         max_consumers = 1
         max_file_size_bytes_per_consumer = settings.BATCH_EXPORT_BIGQUERY_UPLOAD_CHUNK_SIZE_BYTES

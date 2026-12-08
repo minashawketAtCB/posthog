@@ -85,15 +85,15 @@ def is_service_disabled_error(response: requests.Response) -> bool:
     )
 
 
-def dataset_exists(
+async def dataset_exists(
     project_id: str | None,
     dataset_id: str,
     integration: GoogleCloudServiceAccountIntegration | None,
     service_account_info: ServiceAccountInfo | None,
 ) -> bool:
-    client = get_client(project_id, integration, service_account_info)
+    client = await get_client(project_id, integration, service_account_info)
     try:
-        _ = client.sync_client.get_dataset(dataset_id)
+        await asyncio.to_thread(client.sync_client.get_dataset, dataset_id)
     except NotFound:
         return False
     return True
@@ -143,15 +143,17 @@ class BigQueryProjectPermissionsTestStep(DestinationTestStep):
 
     async def _run_step(self) -> DestinationTestStepResult:
         """Run this test step."""
-        return await asyncio.to_thread(self._check_permissions)
+        assert self.dataset_id is not None
+        exists = await dataset_exists(self.project_id, self.dataset_id, self.integration, self.service_account_info)
+        return await asyncio.to_thread(self._check_permissions, exists)
 
-    def _check_permissions(self) -> DestinationTestStepResult:
+    def _check_permissions(self, exists: bool) -> DestinationTestStepResult:
         # This method should be called by `run()` which ensures this test step is configured
         # with non-`None` values.
         assert self.project_id is not None
         assert self.dataset_id is not None
 
-        if dataset_exists(self.project_id, self.dataset_id, self.integration, self.service_account_info):
+        if exists:
             required = [JOBS_CREATE_PERMISSION]
         else:
             required = [DATASETS_CREATE_PERMISSION, JOBS_CREATE_PERMISSION]
@@ -218,7 +220,7 @@ class BigQueryDatasetExistsOrCreatableTestStep(BigQueryDatasetTestStep):
         """Run this test step."""
         assert self.dataset_id is not None
 
-        if dataset_exists(self.project_id, self.dataset_id, self.integration, self.service_account_info):
+        if await dataset_exists(self.project_id, self.dataset_id, self.integration, self.service_account_info):
             return DestinationTestStepResult(status=Status.PASSED)
 
         return DestinationTestStepResult(
@@ -238,7 +240,7 @@ class BigQueryTableIfDatasetExistsTestStep(BigQueryTableTestStep):
         """Run this test step."""
         assert self.dataset_id is not None
 
-        if not dataset_exists(self.project_id, self.dataset_id, self.integration, self.service_account_info):
+        if not await dataset_exists(self.project_id, self.dataset_id, self.integration, self.service_account_info):
             return DestinationTestStepResult(
                 status=Status.SKIPPED,
                 message=f"Dataset '{self.dataset_id}' does not exist yet, so its tables cannot be checked. They are created with the dataset.",
