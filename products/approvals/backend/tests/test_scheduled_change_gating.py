@@ -6,19 +6,21 @@ from uuid import UUID
 from posthog.test.base import APIBaseTest
 from unittest.mock import patch
 
+from django.db import connection
 from django.utils import timezone
 
 from parameterized import parameterized
 
 from posthog.constants import AvailableFeature
 from posthog.models import Organization, Team, User
-from posthog.tasks.process_scheduled_changes import process_scheduled_changes
+from posthog.tasks.process_scheduled_changes import MAX_RETRY_ATTEMPTS, process_scheduled_changes
 
 from products.access_control.backend.facade.testing import (
     create_access_control,
     create_property_access_control,
     delete_property_access_control_rule,
 )
+from products.approvals.backend import scheduled_changes
 from products.approvals.backend.models import ApprovalPolicy, ChangeRequest, ChangeRequestState, ValidationStatus
 from products.approvals.backend.services import ChangeRequestService
 from products.cohorts.backend.models.cohort import Cohort
@@ -967,6 +969,35 @@ class TestScheduledChangeGating(APIBaseTest):
         # The stale change never applied.
         flag.refresh_from_db()
         assert flag.active is False
+
+    def test_a_schedule_that_runs_out_of_retries_releases_its_approved_change_request(self, _mock_enabled):
+        self._enable_policy()
+        flag = self._disabled_flag()
+        enable = {"operation": "update_status", "value": True}
+        scheduled = self._schedule(flag, enable, timezone.now() - timedelta(seconds=30))
+        approved_cr = scheduled.change_request
+        assert approved_cr is not None
+        ChangeRequestService(approved_cr, self.user).approve()
+        ScheduledChange.objects.filter(pk=scheduled.pk).update(failure_count=MAX_RETRY_ATTEMPTS - 1)
+        apply = scheduled_changes.apply_change_request
+
+        def apply_then_abort(change_request: ChangeRequest) -> Any:
+            result = apply(change_request)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 / 0")
+            return result
+
+        with patch.object(scheduled_changes, "apply_change_request", side_effect=apply_then_abort):
+            process_scheduled_changes()
+
+        scheduled.refresh_from_db()
+        approved_cr.refresh_from_db()
+        assert scheduled.executed_at is not None
+        assert approved_cr.state == ChangeRequestState.FAILED
+        assert FeatureFlag.objects.get(pk=flag.pk).active is False
+        replacement = self._gate(flag, enable)
+        assert replacement is not None
+        assert replacement.id != approved_cr.id
 
     @parameterized.expand([("one_time", False), ("recurring", True)])
     def test_failed_approved_apply_ends_only_a_one_time_schedule(self, _mock_enabled, _name: str, recurring: bool):

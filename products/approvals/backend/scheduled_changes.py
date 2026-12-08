@@ -11,6 +11,7 @@ change. The applier then keys off that binding (see ``process_scheduled_changes`
 
 import logging
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
+from uuid import UUID
 
 from django.db import transaction
 from django.http import HttpRequest
@@ -273,6 +274,23 @@ def _expire_change_request(change_request: ChangeRequest, scheduled_change: "Sch
             )
 
     transaction.on_commit(_notify)
+
+
+def fail_change_request_of_ended_schedule(
+    *, change_request_id: UUID, team_id: int, scheduled_change_id: int, reason: str
+) -> None:
+    """A pending or approved request blocks a new request for the same change.
+    So a request that outlives its schedule would keep the editor from scheduling a replacement.
+    The approval votes stay on the request.
+    """
+    change_request = ChangeRequest.objects.select_for_update().get(pk=change_request_id, team_id=team_id)
+    if change_request.state not in (ChangeRequestState.PENDING, ChangeRequestState.APPROVED):
+        return
+    if change_request.scheduled_changes.filter(executed_at__isnull=True).exclude(pk=scheduled_change_id).exists():
+        return
+    change_request.state = ChangeRequestState.FAILED
+    change_request.apply_error = reason
+    change_request.save(update_fields=["state", "apply_error", "updated_at"])
 
 
 def apply_gated_scheduled_change(scheduled_change: "ScheduledChange", flag: "FeatureFlag") -> bool:

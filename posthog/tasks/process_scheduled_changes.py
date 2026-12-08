@@ -22,6 +22,7 @@ from posthog.exceptions import ApprovedChangeNotApplied
 from posthog.exceptions_capture import capture_exception
 
 from products.approvals.backend.exceptions import ApprovalRequired
+from products.approvals.backend.facade.api import fail_change_request_of_ended_schedule
 from products.approvals.backend.scheduled_changes import apply_gated_scheduled_change, regate_recurring_scheduled_change
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
@@ -245,6 +246,14 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception, rolled_
 
     if not will_retry:
         scheduled_change.executed_at = timezone.now()
+        # A rolled-back apply also rolled back the request's move to APPLIED, so the request is still live.
+        if scheduled_change.change_request_id is not None:
+            fail_change_request_of_ended_schedule(
+                change_request_id=scheduled_change.change_request_id,
+                team_id=scheduled_change.team_id,
+                scheduled_change_id=scheduled_change.id,
+                reason=f"The scheduled change failed: {error}",
+            )
     # For recoverable errors under retry limit, leave executed_at=NULL to allow retries
 
     scheduled_change.save()
