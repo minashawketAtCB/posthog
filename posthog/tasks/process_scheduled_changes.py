@@ -276,7 +276,9 @@ def process_scheduled_changes() -> None:
                 # created_by rows, adding contention with the approve flow that mutates ChangeRequest.
                 # Postgres refuses FOR UPDATE in a query that has a window function. This query takes the
                 # lock, and the batch_ids subquery holds the window function.
-                ScheduledChange.objects.select_for_update(nowait=True, of=("self",))
+                # A row that another transaction has locked is skipped, so one contended row does not stop
+                # the sweep for other projects. The next sweep selects the skipped row again.
+                ScheduledChange.objects.select_for_update(skip_locked=True, of=("self",))
                 # No select_related("change_request"): apply_gated_scheduled_change always re-fetches
                 # the bound CR under select_for_update (the prefetched copy can be stale), and the
                 # rest of the loop only reads change_request_id — a local column needing no join.
@@ -288,7 +290,14 @@ def process_scheduled_changes() -> None:
                 .order_by("scheduled_at", "id")
             )
 
+            # A row that stays due after a failure keeps its target out of this sweep, so a later change
+            # to the same record cannot run before the earlier one retries.
+            blocked_targets: set[tuple[int, str, str]] = set()
+
             for scheduled_change in scheduled_changes:
+                target = (scheduled_change.team_id, scheduled_change.model_name, str(scheduled_change.record_id))
+                if target in blocked_targets:
+                    continue
                 has_recurrence_config = scheduled_change.recurrence_interval or scheduled_change.cron_expression
 
                 orphaned_target = False
@@ -461,8 +470,11 @@ def process_scheduled_changes() -> None:
                 try:
                     with transaction.atomic():
                         _record_failure(scheduled_change, error, rolled_back)
+                    if scheduled_change.executed_at is None:
+                        blocked_targets.add(target)
                 except DatabaseError as exc:
                     # The row stays due, so the next sweep selects it again.
+                    blocked_targets.add(target)
                     capture_exception(error)
                     capture_exception(exc)
                     continue

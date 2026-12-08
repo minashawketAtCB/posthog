@@ -408,6 +408,46 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert failing.failure_reason is not None
         assert json.loads(failing.failure_reason)["error_type"] == "ValueError"
 
+    def test_a_retrying_change_holds_back_later_changes_to_the_same_record(self) -> None:
+        flag = FeatureFlag.objects.create(
+            name="held", key="held-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        enable, disable = (
+            ScheduledChange.objects.create(
+                team=self.team,
+                record_id=flag.id,
+                model_name="FeatureFlag",
+                payload={"operation": "update_status", "value": value},
+                scheduled_at=datetime.now(UTC) - timedelta(seconds=seconds_ago),
+            )
+            for value, seconds_ago in ((True, 60), (False, 30))
+        )
+        dispatch = FeatureFlag.scheduled_changes_dispatcher
+
+        def abort_the_enable(flag: FeatureFlag, payload: dict[str, Any], *args: Any, **kwargs: Any) -> None:
+            if payload["value"] is True:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT 1 / 0")
+            return dispatch(flag, payload, *args, **kwargs)
+
+        with patch.object(FeatureFlag, "scheduled_changes_dispatcher", autospec=True, side_effect=abort_the_enable):
+            process_scheduled_changes()
+
+        enable.refresh_from_db()
+        disable.refresh_from_db()
+        assert enable.executed_at is None
+        assert enable.failure_count == 1
+        assert disable.executed_at is None
+
+        process_scheduled_changes()
+
+        enable.refresh_from_db()
+        disable.refresh_from_db()
+        flag.refresh_from_db()
+        assert enable.executed_at is not None
+        assert disable.executed_at is not None
+        assert flag.active is False
+
     def test_a_database_error_recording_a_failure_does_not_block_the_batch(self) -> None:
         broken_flag, other_flag, failing, applying = self._failing_and_applying_changes()
         dispatch = FeatureFlag.scheduled_changes_dispatcher

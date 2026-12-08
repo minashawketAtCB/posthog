@@ -1096,7 +1096,7 @@
   ORDER BY "posthog_scheduledchange"."scheduled_at" ASC,
            "posthog_scheduledchange"."id" ASC
   FOR
-  UPDATE OF "posthog_scheduledchange" NOWAIT
+  UPDATE OF "posthog_scheduledchange" SKIP LOCKED
   '''
 # ---
 # name: TestProcessScheduledChanges.test_schedule_feature_flag_multiple_changes.30
