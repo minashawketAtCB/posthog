@@ -195,6 +195,66 @@ def compute_next_run_cron(cron_expr: str, current: datetime, tz: tzinfo = UTC) -
     return next_run.astimezone(UTC)
 
 
+def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None:
+    # The row's savepoint may have rolled back writes that this in-memory row still holds.
+    scheduled_change.refresh_from_db()
+
+    # Build comprehensive failure context (only info not already in ScheduledChange columns)
+    failure_context: dict[str, str | int | bool] = {
+        "error": str(error),
+        "error_type": error.__class__.__name__,
+    }
+
+    # Add execution context
+    if current_task and hasattr(current_task, "request") and current_task.request:
+        task_id = getattr(current_task.request, "id", None)
+        worker_hostname = getattr(current_task.request, "hostname", None)
+        if task_id is not None:
+            failure_context["task_id"] = str(task_id)
+        if worker_hostname is not None:
+            failure_context["worker_hostname"] = str(worker_hostname)
+
+    # Add system context
+    try:
+        failure_context["hostname"] = os.getenv("HOSTNAME") or socket.gethostname()
+    except:
+        failure_context["hostname"] = "unknown"
+
+    # A failed approved apply ends only this occurrence of a recurring schedule.
+    # The retry finds the FAILED change request, skips it, and re-gates the next occurrence.
+    # It does not count against the retry budget. Otherwise a fifth skipped occurrence would end the schedule.
+    ends_only_this_occurrence = scheduled_change.is_recurring and isinstance(error, ApprovedChangeNotApplied)
+    if not ends_only_this_occurrence:
+        scheduled_change.failure_count += 1
+
+    # Determine if we will retry based on error type and failure count
+    is_unrecoverable = is_unrecoverable_error(error) and not ends_only_this_occurrence
+    has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
+    will_retry = not is_unrecoverable and not has_exceeded_max_retries
+
+    # Add retry status to failure context
+    failure_context["will_retry"] = will_retry
+    failure_context["retry_count"] = scheduled_change.failure_count
+    failure_context["max_retries"] = MAX_RETRY_ATTEMPTS
+
+    if has_exceeded_max_retries:
+        failure_context["retry_exhausted"] = True
+
+    if is_unrecoverable:
+        failure_context["error_classification"] = "unrecoverable"
+    else:
+        failure_context["error_classification"] = "recoverable"
+
+    scheduled_change.failure_reason = json.dumps(failure_context)
+
+    # Only mark as permanently failed if we won't retry
+    if not will_retry:
+        scheduled_change.executed_at = timezone.now()
+    # For recoverable errors under retry limit, leave executed_at=NULL to allow retries
+
+    scheduled_change.save()
+
+
 def process_scheduled_changes() -> None:
     try:
         with transaction.atomic():
@@ -398,65 +458,13 @@ def process_scheduled_changes() -> None:
                 if error is None:
                     continue
 
-                # The savepoint may have rolled back writes that the in-memory row still holds.
-                scheduled_change.refresh_from_db()
-
-                # Build comprehensive failure context (only info not already in ScheduledChange columns)
-                failure_context: dict[str, str | int | bool] = {
-                    "error": str(error),
-                    "error_type": error.__class__.__name__,
-                }
-
-                # Add execution context
-                if current_task and hasattr(current_task, "request") and current_task.request:
-                    task_id = getattr(current_task.request, "id", None)
-                    worker_hostname = getattr(current_task.request, "hostname", None)
-                    if task_id is not None:
-                        failure_context["task_id"] = str(task_id)
-                    if worker_hostname is not None:
-                        failure_context["worker_hostname"] = str(worker_hostname)
-
-                # Add system context
                 try:
-                    failure_context["hostname"] = os.getenv("HOSTNAME") or socket.gethostname()
-                except:
-                    failure_context["hostname"] = "unknown"
-
-                # A failed approved apply ends only this occurrence of a recurring schedule.
-                # The retry finds the FAILED change request, skips it, and re-gates the next occurrence.
-                # It does not count against the retry budget. Otherwise a fifth skipped occurrence would end the schedule.
-                ends_only_this_occurrence = scheduled_change.is_recurring and isinstance(
-                    error, ApprovedChangeNotApplied
-                )
-                if not ends_only_this_occurrence:
-                    scheduled_change.failure_count += 1
-
-                # Determine if we will retry based on error type and failure count
-                is_unrecoverable = is_unrecoverable_error(error) and not ends_only_this_occurrence
-                has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
-                will_retry = not is_unrecoverable and not has_exceeded_max_retries
-
-                # Add retry status to failure context
-                failure_context["will_retry"] = will_retry
-                failure_context["retry_count"] = scheduled_change.failure_count
-                failure_context["max_retries"] = MAX_RETRY_ATTEMPTS
-
-                if has_exceeded_max_retries:
-                    failure_context["retry_exhausted"] = True
-
-                if is_unrecoverable:
-                    failure_context["error_classification"] = "unrecoverable"
-                else:
-                    failure_context["error_classification"] = "recoverable"
-
-                scheduled_change.failure_reason = json.dumps(failure_context)
-
-                # Only mark as permanently failed if we won't retry
-                if not will_retry:
-                    scheduled_change.executed_at = timezone.now()
-                # For recoverable errors under retry limit, leave executed_at=NULL to allow retries
-
-                scheduled_change.save()
+                    with transaction.atomic():
+                        _record_failure(scheduled_change, error)
+                except DatabaseError as exc:
+                    # The row stays due, so the next sweep selects it again.
+                    capture_exception(exc)
+                    continue
 
                 # orphaned_target covers any target row missing for this record_id/team_id —
                 # most commonly deleted after the change was scheduled, but also a record_id

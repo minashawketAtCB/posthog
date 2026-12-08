@@ -362,6 +362,56 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert failing.failure_count == 1
         assert (failing.executed_at is not None) is permanent
 
+    def test_a_database_error_recording_a_failure_does_not_block_the_batch(self) -> None:
+        broken_flag = FeatureFlag.objects.create(
+            name="broken", key="broken-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        other_flag = FeatureFlag.objects.create(
+            name="other", key="other-flag", active=False, filters={"groups": []}, team=self.team
+        )
+        failing = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=broken_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=60)),
+        )
+        applying = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=other_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=30)),
+        )
+        dispatch = FeatureFlag.scheduled_changes_dispatcher
+        save = ScheduledChange.save
+
+        def dispatch_or_fail(flag: FeatureFlag, *args: Any, **kwargs: Any) -> None:
+            if flag.id == broken_flag.id:
+                raise ValueError("Invalid payload")
+            return dispatch(flag, *args, **kwargs)
+
+        def save_or_abort(row: ScheduledChange, *args: Any, **kwargs: Any) -> None:
+            if row.id == failing.id and row.failure_reason is not None:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT 1 / 0")
+            return save(row, *args, **kwargs)
+
+        with (
+            patch.object(FeatureFlag, "scheduled_changes_dispatcher", autospec=True, side_effect=dispatch_or_fail),
+            patch.object(ScheduledChange, "save", autospec=True, side_effect=save_or_abort),
+        ):
+            process_scheduled_changes()
+
+        other_flag.refresh_from_db()
+        failing.refresh_from_db()
+        applying.refresh_from_db()
+        assert other_flag.active is True
+        assert applying.executed_at is not None
+        assert failing.executed_at is None
+        assert failing.failure_reason is None
+        assert failing.failure_count == 0
+
     @parameterized.expand(
         [
             ("deleted_cohort", "unrecoverable", "has been deleted"),
