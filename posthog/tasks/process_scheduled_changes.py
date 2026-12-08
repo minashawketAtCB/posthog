@@ -195,9 +195,11 @@ def compute_next_run_cron(cron_expr: str, current: datetime, tz: tzinfo = UTC) -
     return next_run.astimezone(UTC)
 
 
-def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None:
+def _record_failure(scheduled_change: ScheduledChange, error: Exception, rolled_back: bool) -> None:
+    """rolled_back means the database undid the row's writes, so the row retries whatever the error says."""
     # The row's savepoint may have rolled back writes that this in-memory row still holds.
-    scheduled_change.refresh_from_db()
+    # The read uses the connection that locked the row, because a replica can lag behind it.
+    scheduled_change.refresh_from_db(using=scheduled_change._state.db)
 
     failure_context: dict[str, str | int | bool] = {
         "error": str(error),
@@ -220,11 +222,13 @@ def _record_failure(scheduled_change: ScheduledChange, error: Exception) -> None
     # A failed approved apply ends only this occurrence of a recurring schedule.
     # The retry finds the FAILED change request, skips it, and re-gates the next occurrence.
     # It does not count against the retry budget. Otherwise a fifth skipped occurrence would end the schedule.
-    ends_only_this_occurrence = scheduled_change.is_recurring and isinstance(error, ApprovedChangeNotApplied)
+    ends_only_this_occurrence = (
+        not rolled_back and scheduled_change.is_recurring and isinstance(error, ApprovedChangeNotApplied)
+    )
     if not ends_only_this_occurrence:
         scheduled_change.failure_count += 1
 
-    is_unrecoverable = is_unrecoverable_error(error) and not ends_only_this_occurrence
+    is_unrecoverable = not rolled_back and is_unrecoverable_error(error) and not ends_only_this_occurrence
     has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
     will_retry = not is_unrecoverable and not has_exceeded_max_retries
 
@@ -289,6 +293,7 @@ def process_scheduled_changes() -> None:
 
                 orphaned_target = False
                 error: Exception | None = None
+                rolled_back = False
                 try:
                     # Each row runs in a savepoint. A database error aborts the transaction. The savepoint then
                     # rolls back the row's writes, and the sweep goes on to the next row. Any other error keeps
@@ -446,12 +451,13 @@ def process_scheduled_changes() -> None:
                     # stays aborted. Leaving the savepoint then raises a database error. The handler records
                     # the first error.
                     error = error or exc
+                    rolled_back = True
                 if error is None:
                     continue
 
                 try:
                     with transaction.atomic():
-                        _record_failure(scheduled_change, error)
+                        _record_failure(scheduled_change, error, rolled_back)
                 except DatabaseError as exc:
                     # The row stays due, so the next sweep selects it again.
                     capture_exception(error)

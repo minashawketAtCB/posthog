@@ -14,7 +14,7 @@ import time_machine
 from posthog.test.base import APIBaseTest, QueryMatchingTest, snapshot_postgres_queries
 from unittest.mock import patch
 
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, connection, router
 from django.test import SimpleTestCase
 
 from parameterized import parameterized
@@ -310,7 +310,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
     @parameterized.expand(
         [
             ("dispatch_raises", "dispatch", "raised", "DataError", False),
-            ("dispatch_replaces_the_error", "dispatch", "replaced_by_another_error", "ValueError", True),
+            ("dispatch_replaces_the_error", "dispatch", "replaced_by_another_error", "ValueError", False),
             ("completing_save_raises", "completing_save", "raised", "DataError", False),
             ("expired_schedule_save_raises", "expired_schedule_save", "raised", "DataError", False),
         ]
@@ -367,6 +367,33 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         assert json.loads(failing.failure_reason)["error_type"] == error_type
         assert failing.failure_count == 1
         assert (failing.executed_at is not None) is permanent
+
+    def test_a_failure_is_recorded_from_the_connection_that_locked_the_row(self) -> None:
+        broken_flag, other_flag, failing, applying = self._failing_and_applying_changes()
+        dispatch = FeatureFlag.scheduled_changes_dispatcher
+        db_for_read = router.db_for_read
+
+        def dispatch_or_fail(flag: FeatureFlag, *args: Any, **kwargs: Any) -> None:
+            if flag.id == broken_flag.id:
+                raise ValueError("Invalid payload")
+            return dispatch(flag, *args, **kwargs)
+
+        def no_replica_reads_of_a_locked_row(model: type, **hints: Any) -> str | None:
+            if model is ScheduledChange and "instance" in hints:
+                raise AssertionError("A locked ScheduledChange was re-read through the read router")
+            return db_for_read(model, **hints)
+
+        with (
+            patch.object(FeatureFlag, "scheduled_changes_dispatcher", autospec=True, side_effect=dispatch_or_fail),
+            patch.object(router, "db_for_read", side_effect=no_replica_reads_of_a_locked_row),
+        ):
+            process_scheduled_changes()
+
+        other_flag.refresh_from_db()
+        failing.refresh_from_db()
+        assert other_flag.active is True
+        assert failing.failure_reason is not None
+        assert json.loads(failing.failure_reason)["error_type"] == "ValueError"
 
     def test_a_database_error_recording_a_failure_does_not_block_the_batch(self) -> None:
         broken_flag, other_flag, failing, applying = self._failing_and_applying_changes()
