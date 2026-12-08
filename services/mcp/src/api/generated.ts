@@ -112515,10 +112515,10 @@ export namespace Schemas {
      * * `error` - Error
      * * `unknown` - Unknown
      */
-    export type PushStatusReasonEnum = typeof PushStatusReasonEnum[keyof typeof PushStatusReasonEnum];
+    export type PushStatusApiReasonEnum = typeof PushStatusApiReasonEnum[keyof typeof PushStatusApiReasonEnum];
 
 
-    export const PushStatusReasonEnum = {
+    export const PushStatusApiReasonEnum = {
       NoDevice: 'no_device',
       IntegrationError: 'integration_error',
       ProviderError: 'provider_error',
@@ -112547,7 +112547,7 @@ export namespace Schemas {
        * * `canceled` - Canceled
        * * `error` - Error
        * * `unknown` - Unknown */
-      reason: PushStatusReasonEnum | null;
+      reason: PushStatusApiReasonEnum | null;
     }
 
     /**
